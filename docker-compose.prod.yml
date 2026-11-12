@@ -5,7 +5,7 @@
 #   docker compose -f docker-compose.prod.yml up -d
 #
 # api and worker run the SAME image and share state through vg-data (SQLite job
-# queue + auth_keys.json + transient uploads). The ~387 MB v9h bundle is baked
+# queue + auth_keys.json + transient uploads). The ~387 MB v9i bundle is baked
 # into the image — there is deliberately no model volume, because a named volume
 # is seeded from the image only while empty and would pin the model at whatever
 # version first started, making every later model update invisible.

@@ -149,3 +149,23 @@ def test_required_paths_are_not_excluded():
     rules = _rules()
     dropped = [p for p in REQUIRED if _excluded(p, rules)]
     assert dropped == [], f".dockerignore is too broad, these are needed: {dropped}"
+
+
+def test_active_bundle_is_in_the_build_context():
+    """The image bakes model_store/ and detector.py loads whatever ACTIVE.json names,
+    verifying every artifact before torch.load. If .dockerignore whitelists a
+    different bundle than the active one, a locally built image fails closed at
+    startup (artifacts missing). CI's deploy job appends the remote-active version
+    itself, but a `docker compose up --build` or a hand-built handoff image does
+    not — keep the checked-in whitelist pointing at the checked-in ACTIVE.json.
+    """
+    import json
+    with open(os.path.join(REPO, "model_store", "ACTIVE.json"), encoding="utf-8") as f:
+        active = json.load(f)[-1]["version"]
+    rules = _rules()
+    dropped = [p for p in (f"model_store/{active}",
+                           f"model_store/{active}/bundle.json",
+                           f"model_store/{active}/aasist.pt") if _excluded(p, rules)]
+    assert dropped == [], (
+        f"active bundle {active!r} is excluded from the Docker build context: {dropped}. "
+        f"Whitelist it in .dockerignore (!model_store/{active} and !model_store/{active}/**).")

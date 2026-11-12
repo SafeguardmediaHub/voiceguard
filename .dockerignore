@@ -25,13 +25,15 @@ governance/
 voice_guard 0ffline/
 # weights & data. CI appends an exception for the version selected by the
 # remote ACTIVE pointer before building, so the image runs fully offline while
-# inactive bundles stay out of the build context.
+# inactive bundles stay out of the build context. The whitelisted bundle below must
+# match the last entry of model_store/ACTIVE.json, or a locally built image fails
+# closed at startup (fenced by tests/test_docker_context.py).
 models/
 model_store/*
 !model_store/ACTIVE.json
 !model_store/registry.jsonl
-!model_store/v9h
-!model_store/v9h/**
+!model_store/v9i
+!model_store/v9i/**
 data/
 cv-corpus-*/
 bias_audit/

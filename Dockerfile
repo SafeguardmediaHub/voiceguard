@@ -1,5 +1,5 @@
 # VoiceGuard — API + worker image (self-contained handoff build).
-# The active model bundle (v9h) is baked in, so the image runs fully offline with no
+# The active model bundle (v9i) is baked in, so the image runs fully offline with no
 # DigitalOcean Spaces credentials. If SPACES_BUCKET is left unset the entrypoint skips
 # the remote pull and uses the baked-in bundle (see docker-entrypoint.sh).
 # Python 3.13 to match the env requirements.txt was frozen from (audioop-lts,
@@ -33,8 +33,8 @@ ENV HF_HOME=/opt/hf \
 RUN python -c "from transformers import Wav2Vec2Model; Wav2Vec2Model.from_pretrained('facebook/wav2vec2-base')"
 RUN python -c "from audioseal import AudioSeal; AudioSeal.load_detector('audioseal_detector_16bits')"
 
-# Bake the active model bundle (v9h) as its own layer — large + stable, so it caches
-# across code changes. Only ACTIVE.json, registry.jsonl and model_store/v9h are in the
+# Bake the active model bundle (v9i) as its own layer — large + stable, so it caches
+# across code changes. Only ACTIVE.json, registry.jsonl and model_store/v9i are in the
 # build context (see .dockerignore); the flat models/ dir and inactive bundles are not.
 COPY model_store /app/model_store
 

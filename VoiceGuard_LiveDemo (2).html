@@ -806,7 +806,13 @@
 <script>
 'use strict';
 
-const SERVER_URL = 'http://localhost:7860';
+// When served by VoiceGuard (local or public), use the same HTTPS origin. This
+// avoids a separate CORS configuration and keeps the bearer key off an insecure
+// raw-IP URL. Retain localhost only for opening this HTML file directly in a
+// developer's browser during local development.
+const SERVER_URL = window.location.protocol === 'file:'
+  ? 'http://localhost:7860'
+  : window.location.origin;
 const CHUNK_DURATION_MS = 4000;
 const MAX_HISTORY = 10;
 
