@@ -75,6 +75,13 @@ positives ≤ current + 5 pp; Wav2Vec2 output spread ≥ 0.05 (collapse check).
 If the export had fewer than 10 *holdout only* clips, ~20% of its training clips were set
 aside automatically for the held-out check; the report lists them.
 
+**Stress-set families.** Clips made by `scripts/make_stress_set.py` carry `fam-xxxxxxxx`
+(their original) in the filename. All versions of one original are kept on the same
+side: auto-selected held-out clips are whole families, and if you mark any version
+*holdout only*, its other versions are moved to held-out too (listed in the report).
+Otherwise a WhatsApp copy in training and a phone copy in held-out would make the
+model look better than it is. See `docs/STRESS_TEST_CHECKLIST.md`.
+
 ## After SHIP
 
 ```bash

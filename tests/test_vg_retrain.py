@@ -954,3 +954,73 @@ def test_pipeline_deletes_wave_cache_after_use(tmp_path):
     cfg = dataclasses_replace(_pipeline_inputs(tmp_path), train_models=("aasist",))
     vr.run_pipeline(cfg, scorer=AasistFakeScorer())
     assert not [d for d, _, _ in os.walk(cfg.work_dir) if os.path.basename(d) == "waves"]
+
+
+# ── Stress-set families: variants of one original never straddle the split ──
+
+def _family_rows(n_fam=10, variants=("whatsapp", "phone_gsm", "social_aac"), label_of=lambda i: i % 2):
+    rows = []
+    for i in range(n_fam):
+        fam = f"fam-{i:08x}"
+        for v in variants:
+            rows.append({"path": f"/x/audio/train/s{i}{v}_clip{i}__{v}__{fam}.wav", "label": label_of(i),
+                         "source": f"{'fake' if label_of(i) else 'real'}_set__{v}",
+                         "sha256": hashlib.sha256(f"{i}{v}".encode()).hexdigest(), "split": "train"})
+    return rows
+
+
+def test_family_of_parses_token_or_falls_back_to_sha():
+    assert vr.family_of({"path": "/a/s1_x__whatsapp__fam-0a1b2c3d.ogg", "sha256": "z"}) == "fam-0a1b2c3d"
+    assert vr.family_of({"path": "/a/plain.wav", "sha256": "abcdef0123456789"}) == "fam-abcdef01"
+
+
+def test_auto_holdout_keeps_families_together():
+    exp = {"revision": {}, "train": _family_rows(), "validation": [], "heldout": []}
+    out, moved = vr.auto_holdout(exp)
+    held = {vr.family_of(r) for r in out["heldout"]}
+    train = {vr.family_of(r) for r in out["train"]}
+    assert held and not held & train
+    assert all(len([r for r in out["heldout"] if vr.family_of(r) == f]) == 3 for f in held)
+    assert any(r["label"] == 1 for r in out["heldout"])
+
+
+def test_manual_heldout_pulls_family_members_out_of_training():
+    rows = _family_rows()
+    manual = [dict(r, split="heldout") for r in rows if "fam-00000003" in r["path"] and "whatsapp" in r["path"]]
+    rest = [r for r in rows if not ("fam-00000003" in r["path"] and "whatsapp" in r["path"])]
+    exp = {"revision": {}, "train": rest, "validation": [], "heldout": manual}
+    out, moved = vr.auto_holdout(exp, min_heldout=1)               # enough heldout: no auto-selection
+    assert not [r for r in out["train"] + out["validation"] if vr.family_of(r) == "fam-00000003"]
+    assert len([r for r in out["heldout"] if vr.family_of(r) == "fam-00000003"]) == 3
+    assert {vr.family_of(r) for r in moved} == {"fam-00000003"}
+
+
+# ── Stress-set review fixes ──────────────────────────────────────────────────
+
+def test_original_and_its_variants_share_a_family():
+    sha = hashlib.sha256(b"original").hexdigest()
+    original = {"path": "/x/audio/heldout/s1_clip.wav", "sha256": sha, "label": 1, "source": "fake_el"}
+    variant = {"path": f"/x/audio/train/s2_clip__whatsapp__fam-{sha[:8]}.ogg", "sha256": "f" * 64,
+               "label": 1, "source": "fake_el__whatsapp"}
+    assert vr.family_of(original) == vr.family_of(variant)
+    out, moved = vr.auto_holdout({"revision": {}, "train": [variant] + _family_rows(), "validation": [],
+                                  "heldout": [dict(original, split="heldout")]}, min_heldout=1)
+    assert variant["path"] in {r["path"] for r in out["heldout"]}
+    assert variant["path"] not in {r["path"] for r in out["train"]}
+
+
+def test_dedupe_drops_v8_clips_whose_variants_are_new():
+    v8sha = hashlib.sha256(b"v8 clip").hexdigest()
+    new = [{"path": f"/e/s_x__phone_gsm__fam-{v8sha[:8]}.wav", "sha256": "a" * 64}]
+    other = [{"path": "v8a"}, {"path": "v8b"}]
+    kept = vr.dedupe(new, other, sha_fn={"v8a": v8sha, "v8b": "b" * 64}.__getitem__)
+    assert [r["path"] for r in kept] == ["v8b"]
+
+
+def test_auto_holdout_too_few_training_clips_left_stops():
+    rows = _family_rows(n_fam=4)                      # 12 rows, 4 families
+    held = [dict(r, split="heldout") for r in rows if "__whatsapp__" in r["path"]]
+    train = [r for r in rows if "__whatsapp__" not in r["path"]]
+    with pytest.raises(PreflightError) as e:
+        vr.auto_holdout({"revision": {}, "train": train, "validation": [], "heldout": held}, min_heldout=1)
+    assert "family" in str(e.value) and "training" in str(e.value)

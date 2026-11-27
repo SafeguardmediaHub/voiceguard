@@ -215,24 +215,65 @@ def load_export(export_dir: str) -> dict:
     return out
 
 
+import re as _re
+
+_FAMILY_RE = _re.compile(r"fam-[0-9a-f]{8}")
+
+
+def family_of(row: dict) -> str:
+    """The stress-set family token (scripts/make_stress_set.py puts fam-<8 hex> in
+    every variant's filename), else the same token computed from the clip's own
+    sha256 — so a clean original and its channel variants are one family."""
+    m = _FAMILY_RE.search(os.path.basename(row["path"]))
+    return m.group(0) if m else "fam-" + str(row["sha256"])[:8]
+
+
 def auto_holdout(export: dict, min_heldout: int = 10, frac: float = 0.2) -> tuple:
-    """If the operator held out fewer than `min_heldout` clips, move ~`frac` of the
-    training clips (stratified by source and label, deterministic by SHA-256) into
-    heldout so every run can show whether the model improved."""
-    out = dict(export)
-    moved = []
-    if len(export["heldout"]) < min_heldout:
-        groups = {}
-        for r in export["train"]:
-            groups.setdefault((r["source"], r["label"]), []).append(r)
-        for key in sorted(groups):
-            g = sorted(groups[key], key=lambda r: r["sha256"])
-            n = max(1 if len(g) >= 3 else 0, round(frac * len(g)))
-            moved.extend(g[:n])
-        moved_ids = {id(r) for r in moved}
-        moved = [dict(r, split="heldout") for r in moved]
-        out["train"] = [r for r in export["train"] if id(r) not in moved_ids]
-        out["heldout"] = list(export["heldout"]) + moved
+    """Keep variant families whole, then, if the operator held out fewer than
+    `min_heldout` clips, move ~`frac` of the training FAMILIES (stratified by base
+    source and label, deterministic) into heldout so every run can show whether
+    the model improved. Versions of one original never straddle the split."""
+    out, moved = dict(export), []
+    to_held = lambda r: dict(r, split="heldout")      # noqa: E731
+
+    def pull(rows, fams):
+        keep, take = [], []
+        for r in rows:
+            (take if family_of(r) in fams else keep).append(r)
+        return keep, take
+
+    # 1. A clip held out by hand drags its family's other versions with it.
+    held_fams = {family_of(r) for r in export["heldout"]}
+    train, t_take = pull(export["train"], held_fams)
+    val, v_take = pull(export["validation"], held_fams)
+    moved += [to_held(r) for r in t_take + v_take]
+    heldout = list(export["heldout"]) + moved
+
+    # 2. Too few held out: pick whole families from training.
+    if len(heldout) < min_heldout:
+        fams = {}
+        for r in train:
+            fams.setdefault(family_of(r), []).append(r)
+        strata = {}
+        for f, rs in fams.items():
+            strata.setdefault((rs[0]["source"].split("__")[0], rs[0]["label"]), []).append(f)
+        pick = set()
+        for key in sorted(strata):
+            fl = sorted(strata[key])
+            pick.update(fl[:max(1 if len(fl) >= 3 else 0, round(frac * len(fl)))])
+        train, t_take = pull(train, pick)
+        val, v_take = pull(val, pick)
+        newly = [to_held(r) for r in t_take + v_take]
+        moved += newly
+        heldout += newly
+    if len(train) < MIN_TRAIN:
+        dragged = len(t_take) if len(export["heldout"]) >= min_heldout else len(moved)
+        raise PreflightError(
+            f"Only {len(train)} training clips are left after keeping each clip family together "
+            f"({dragged} clip(s) were moved to held-out because another version of the same original "
+            f"is held out). At least {MIN_TRAIN} are needed. On the dashboard, mark whole families "
+            "(all versions of an original) as either training or holdout only, then re-export.")
+    out["train"], out["validation"], out["heldout"] = train, val, heldout
     if not any(r["label"] == 1 for r in out["heldout"]):
         raise PreflightError("There are no fake clips available for the held-out check, so the "
                              "notebook cannot show the new model catches more fakes. Add fake "
@@ -301,7 +342,13 @@ def dedupe(new_rows: list, other_rows: list, sha_fn=None) -> list:
     clip is both trained on and judged."""
     sha_fn = sha_fn or sha256_file
     new = {r["sha256"] for r in new_rows}
-    return [r for r in other_rows if sha_fn(r["path"]) not in new]
+    fams = {family_of(r) for r in new_rows}       # channel variants of a v8 clip count too
+    kept = []
+    for r in other_rows:
+        sha = sha_fn(r["path"])
+        if sha not in new and "fam-" + sha[:8] not in fams:
+            kept.append(r)
+    return kept
 
 
 def sample_replay(v8_train: list, n_new: int, ratio: int, seed: int = 42) -> list:
