@@ -136,6 +136,15 @@ def test_weak_spots_requires_admin(client, auth_key, admin_key):
     assert r.status_code == 200 and set(r.json()) == {"channels", "rows"}
 
 
+def test_bulk_curation_endpoint(client, auth_key, admin_key):
+    url = "/admin/evaluations/api/curation/bulk"
+    body = {"sample_ids": ["es_missing"], "decision": "train"}
+    assert client.post(url, json=body, headers=_hdr(auth_key)).status_code == 403
+    r = client.post(url, json=body, headers=_hdr(admin_key))
+    assert r.status_code == 200 and r.json()["updated"] == [] and r.json()["skipped"][0]["sample_id"] == "es_missing"
+    assert client.post(url, json={**body, "decision": "approve"}, headers=_hdr(admin_key)).status_code == 400
+
+
 def test_evaluation_batch_upload_and_queue(client, admin_key):
     r = client.post("/admin/evaluations/api/batches", headers=_hdr(admin_key), data={
         "name": "CI evaluation batch", "source": "ci_fake", "label": "1", "notes": "test only",

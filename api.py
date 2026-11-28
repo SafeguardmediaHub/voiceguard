@@ -10,6 +10,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
+from pydantic import BaseModel
 
 import detector
 import auth
@@ -330,6 +331,21 @@ def evaluation_update_curation(sample_id: str, curation_status: str = Form(...),
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
     return _json_safe(sample)
+
+
+class BulkCuration(BaseModel):
+    sample_ids: list[str]
+    decision: str
+    note: str = ""
+
+
+@app.post("/admin/evaluations/api/curation/bulk")
+def evaluation_bulk_curation(body: BulkCuration, client: dict = Depends(require_evaluation_admin)):
+    """Apply one reviewer decision to many clips; this never triggers model training."""
+    try:
+        return _json_safe(evaluations.bulk_curation(body.sample_ids, body.decision, body.note))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
 
 
 @app.get("/admin/evaluations/api/curation-summary")

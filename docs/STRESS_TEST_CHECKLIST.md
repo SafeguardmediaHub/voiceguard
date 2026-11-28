@@ -86,6 +86,8 @@ records how every file was made.
 ## 5. Feed weak spots into retraining
 
 - Approve the missed fakes / false-positive reals for training and build a dataset.
+  In a batch: *Show → Hard cases only*, tick the header box (selects all shown), choose
+  **Train** (or Holdout only) in the bulk bar, **Apply to selected**. Listen first (▶).
 - **Keep families together.** Every generated file carries `fam-xxxxxxxx` (its
   original). Put all versions of one original in the same split. The retrain notebook
   enforces this anyway: if any version is *holdout only*, its siblings are moved to

@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(path.join(here, '..', 'dashboard', 'evaluations.html'), 'utf8');
 const block = html.match(/\/\/ <pure-helpers>([\s\S]*?)\/\/ <\/pure-helpers>/);
 assert.ok(block, 'pure-helpers block not found in evaluations.html');
-const H = new Function(block[1] + '\nreturn { groupFolderFiles, planFolder, cellClass };')();
+const H = new Function(block[1] + '\nreturn { groupFolderFiles, planFolder, cellClass, decisionOf, filterBatches, isBusy };')();
 
 const f = (rel, size = 10) => ({ name: rel.split('/').pop(), webkitRelativePath: rel, size });
 
@@ -51,6 +51,35 @@ test('planFolder skips scored, reuses uploading, creates otherwise', () => {
   assert.deepEqual(H.planFolder('real_podcast__clean', batches), { action: 'reuse', batch_id: 'eb_2' });
   assert.deepEqual(H.planFolder('fake_arabic__mp3_low', batches), { action: 'create' });
   assert.deepEqual(H.planFolder('fake_new__clean', batches), { action: 'create' });
+});
+
+test('decisionOf maps stored status and split to one decision', () => {
+  const d = (curation_status, dataset_split) => H.decisionOf({ curation_status, dataset_split });
+  assert.equal(d('approved_for_training', 'train'), 'train');
+  assert.equal(d('approved_for_training', 'validation'), 'validation');
+  assert.equal(d('holdout_only', 'holdout'), 'holdout');
+  assert.equal(d('rejected', null), 'reject');
+  assert.equal(d('needs_label_review', null), 'not_reviewed');
+  assert.equal(d(undefined, undefined), 'not_reviewed');
+});
+
+test('filterBatches matches name or source, case-insensitive', () => {
+  const batches = [
+    { name: 'Stress 2026-11-28 · fake_hausa__whatsapp', source: 'fake_hausa__whatsapp' },
+    { name: 'September ElevenLabs check', source: 'elevenlabs_v3' },
+  ];
+  assert.equal(H.filterBatches(batches, '').length, 2);
+  assert.equal(H.filterBatches(batches, '  ').length, 2);
+  assert.deepEqual(H.filterBatches(batches, 'HAUSA').map(b => b.source), ['fake_hausa__whatsapp']);
+  assert.deepEqual(H.filterBatches(batches, 'elevenlabs').map(b => b.source), ['elevenlabs_v3']);
+  assert.equal(H.filterBatches(batches, 'zzz').length, 0);
+});
+
+test('isBusy is true only while scoring', () => {
+  assert.equal(H.isBusy('queued'), true);
+  assert.equal(H.isBusy('running'), true);
+  assert.equal(H.isBusy('uploading'), false);
+  assert.equal(H.isBusy('complete'), false);
 });
 
 test('cellClass', () => {

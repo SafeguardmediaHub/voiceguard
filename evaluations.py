@@ -566,6 +566,53 @@ def update_curation(sample_id, curation_status, dataset_split=None, note=""):
     return get_sample_public(sample_id)
 
 
+DECISIONS = {
+    "not_reviewed": ("needs_label_review", None),
+    "train": ("approved_for_training", "train"),
+    "validation": ("approved_for_training", "validation"),
+    "holdout": ("holdout_only", "holdout"),
+    "reject": ("rejected", None),
+}
+BULK_MAX = 1000
+
+
+def bulk_curation(sample_ids, decision, note=""):
+    """Apply one reviewer decision to many clips in one transaction.
+
+    An empty note keeps each clip's existing note. Clips that are not scored (or do
+    not exist) are skipped and reported, never an error for the whole request.
+    """
+    init_db()
+    if decision not in DECISIONS:
+        raise ValueError(f"unknown decision; use one of {', '.join(DECISIONS)}")
+    sample_ids = list(sample_ids or [])
+    if len(sample_ids) > BULK_MAX:
+        raise ValueError(f"at most {BULK_MAX} clips per bulk change")
+    status, split = DECISIONS[decision]
+    note = (note or "").strip()[:2000]
+    updated, skipped = [], []
+    conn = _connect()
+    try:
+        for sample_id in dict.fromkeys(sample_ids):
+            row = conn.execute("SELECT status FROM evaluation_samples WHERE sample_id=?", (sample_id,)).fetchone()
+            if row is None:
+                skipped.append({"sample_id": sample_id, "reason": "clip not found"})
+            elif row["status"] != "done":
+                skipped.append({"sample_id": sample_id, "reason": "only successfully scored clips can be curated"})
+            else:
+                if note:
+                    conn.execute("UPDATE evaluation_samples SET curation_status=?, dataset_split=?, curation_note=? "
+                                 "WHERE sample_id=?", (status, split, note, sample_id))
+                else:
+                    conn.execute("UPDATE evaluation_samples SET curation_status=?, dataset_split=? WHERE sample_id=?",
+                                 (status, split, sample_id))
+                updated.append(sample_id)
+        conn.commit()
+    finally:
+        conn.close()
+    return {"updated": updated, "skipped": skipped}
+
+
 def get_sample_public(sample_id):
     """Dashboard-safe single-sample representation, without host file paths."""
     init_db()

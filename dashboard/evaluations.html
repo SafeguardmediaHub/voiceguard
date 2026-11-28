@@ -27,6 +27,17 @@
     .spots .cell b { display:block; font-size:14px; } .spots .cell span { font-size:11px; color:var(--muted); }
     .spots .weak { background:#4c1d2a; } .spots .weak b { color:var(--bad); } .spots .ok b { color:var(--good); } .spots .empty { color:var(--muted); cursor:default; }
     .folder-list { max-height:260px; overflow:auto; margin-top:10px; } .folder-list td { padding:5px 7px; } .folder-list input { width:auto; }
+    .review td { vertical-align:middle; } .review input[type=checkbox], th input[type=checkbox] { width:auto; } .review select { padding:5px; font-size:13px; min-width:150px; }
+    .review .play { width:auto; margin:0 6px 0 0; padding:3px 8px; } .review .expand { width:auto; margin:0; padding:3px 9px; background:#243247; border-color:var(--line); }
+    .review tr.selected td { background:#1e2a44; } .review tr.detail td { background:#121c2e; padding:14px; }
+    .detail-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px; } .detail-grid h3 { margin:0 0 6px; font-size:13px; color:var(--muted); font-weight:600; }
+    .detail-grid textarea { font-size:12px; min-height:60px; }
+    .bulk { display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding:10px; margin:10px 0; border:1px solid var(--line); border-radius:8px; background:#121c2e; }
+    .bulk > * { width:auto; margin:0; } .bulk input[type=text] { flex:1 1 200px; } .bulk select { min-width:170px; }
+    .player { display:flex; gap:10px; align-items:center; margin:8px 0; } .player audio { width:320px; margin:0; }
+    #toasts { position:fixed; right:18px; bottom:18px; display:flex; flex-direction:column; gap:8px; max-width:420px; z-index:10; }
+    .toast { padding:10px 34px 10px 12px; border-radius:8px; background:#1f2b40; border:1px solid var(--line); border-left:4px solid var(--good); position:relative; white-space:pre-wrap; box-shadow:0 6px 20px rgba(0,0,0,.4); font-size:14px; }
+    .toast.error { border-left-color:var(--bad); } .toast button { position:absolute; top:4px; right:4px; width:auto; margin:0; padding:2px 7px; background:transparent; border:0; color:var(--muted); }
     .diagnostic { min-width:265px; max-width:340px; font-size:12px; line-height:1.42; } .diagnostic b { color:#dbeafe; } .risk { display:inline-block; margin-top:5px; padding:3px 6px; border-radius:6px; background:#243247; font-size:12px; } audio { display:block; width:210px; max-width:100%; margin-top:6px; }
   </style>
 </head>
@@ -56,7 +67,7 @@
       </form>
     </section>
   </div>
-  <p id="message" role="status"></p>
+  <div id="toasts" role="status" aria-live="polite"></div>
 
   <section class="card wide"><h2>Upload a stress-set folder</h2>
     <p class="muted">Pick the <code>stress_set</code> folder made by <code>scripts/make_stress_set.py</code>. Each subfolder becomes one batch: source = folder name, label from its <code>real_</code> / <code>fake_</code> prefix. Folders already scored are skipped and an interrupted upload resumes, so it is safe to run again.</p>
@@ -87,6 +98,7 @@
   </section>
   <section class="card wide"><h2>Recent batches</h2>
     <p class="muted tiny">Repeated uploads under the same source category stay separate historical batches. Use the batch name and date to distinguish each run.</p>
+    <label>Search batches <input id="batch-search" type="search" placeholder="hausa, whatsapp, elevenlabs…"></label>
     <div class="scroll"><table><thead><tr><th>Created</th><th>Batch name</th><th>Source category</th><th>Label</th><th>Status</th><th>Progress</th><th></th></tr></thead>
     <tbody id="batches"><tr><td colspan="7" class="muted">No data loaded.</td></tr></tbody></table></div>
     <div class="toolbar" style="justify-content:flex-end; margin-top:12px;">
@@ -106,16 +118,24 @@
     <div class="scroll"><table><thead><tr><th>Created</th><th>Revision</th><th>Composition</th><th>Notes</th><th>Export</th></tr></thead>
     <tbody id="datasets"><tr><td colspan="5" class="muted">No dataset revisions created yet.</td></tr></tbody></table></div>
   </section>
-  <section class="card wide"><h2>Batch review, curation, and hard-case evidence</h2>
+  <section class="card wide" id="review-section"><h2>Batch review and curation</h2>
+    <p id="batch-meta" class="batch-meta">Open a batch from <b>Recent batches</b> or click a cell in <b>Weak spots</b>. Downloads are admin-only; check provenance and consent before choosing Train.</p>
     <div class="toolbar">
-      <label>Batch review (date · name · source · label) <select id="batch-selector"><option value="">Load the dashboard first</option></select></label>
       <label>Show <select id="sample-filter"><option value="all">All files</option><option value="mistakes">Hard cases only</option><option value="correct">Correct only</option><option value="errors">Processing errors only</option></select></label>
-      <button type="button" id="open-batch">Open batch</button>
       <button type="button" id="download-hard-cases">Download hard-case CSV</button>
     </div>
-    <p id="batch-meta" class="batch-meta">Choose a batch to inspect file-level evidence. Downloads are admin-only; inspect provenance and consent before any future fine-tuning use.</p>
-    <div class="scroll"><table><thead><tr><th>File</th><th>Outcome</th><th>Final prediction &amp; adversarial risk</th><th>Model signals</th><th>Fusion evidence</th><th>Diagnostic guidance</th><th>Reviewer decision</th><th>Evidence &amp; playback</th></tr></thead>
-    <tbody id="samples"><tr><td colspan="8" class="muted">No batch selected.</td></tr></tbody></table></div>
+    <div class="bulk" aria-label="Bulk decision">
+      <span id="bulk-count" class="muted">0 selected</span>
+      <select id="bulk-decision" aria-label="Decision for selected clips">
+        <option value="train">Train</option><option value="validation">Validation</option><option value="holdout">Holdout only — never train</option>
+        <option value="reject">Reject — do not export</option><option value="not_reviewed">Not reviewed</option>
+      </select>
+      <input type="text" id="bulk-note" maxlength="2000" placeholder="Note (optional; empty keeps each clip's note)">
+      <button type="button" id="bulk-apply" disabled>Apply to selected</button>
+    </div>
+    <div class="player"><audio id="player" controls preload="none"></audio><span id="now-playing" class="muted tiny">Press ▶ on a clip to listen.</span></div>
+    <div class="scroll"><table class="review"><thead><tr><th><input type="checkbox" id="select-shown" aria-label="Select all shown clips"></th><th>File</th><th>Outcome</th><th>Score</th><th>Decision</th><th></th></tr></thead>
+    <tbody id="samples"><tr><td colspan="6" class="muted">No batch selected.</td></tr></tbody></table></div>
   </section>
 </main>
 <script>
@@ -161,10 +181,32 @@
     if (!cell || cell.rate == null || !cell.n) return 'empty';
     return cell.weak ? 'weak' : 'ok';
   }
+
+  // One reviewer decision per clip; maps onto the stored (status, split) pair.
+  const DECISIONS = [
+    ['not_reviewed', 'Not reviewed'], ['train', 'Train'], ['validation', 'Validation'],
+    ['holdout', 'Holdout only — never train'], ['reject', 'Reject — do not export'],
+  ];
+  function decisionOf(sample) {
+    const status = sample.curation_status;
+    if (status === 'approved_for_training') return sample.dataset_split === 'validation' ? 'validation' : 'train';
+    if (status === 'holdout_only') return 'holdout';
+    if (status === 'rejected') return 'reject';
+    return 'not_reviewed';
+  }
+
+  function filterBatches(batches, query) {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return batches;
+    return batches.filter(b => (b.name || '').toLowerCase().includes(q) || (b.source || '').toLowerCase().includes(q));
+  }
+
+  function isBusy(status) { return status === 'queued' || status === 'running'; }
   // </pure-helpers>
 
   const $ = id => document.getElementById(id);
-  const state = { batches: [], batchPage: 0, active: null, ping: null, datasets: [], curation: null };
+  const state = { batches: [], batchPage: 0, active: null, ping: null, datasets: [], curation: null,
+                  selected: new Set(), expanded: new Set(), renderPending: false };
   const BATCHES_PER_PAGE = 10;
   // Caddy rejects a whole multipart request above 25 MiB.  Leave headroom for
   // multipart framing and upload a large selection sequentially, so 50–100
@@ -172,7 +214,23 @@
   const UPLOAD_GROUP_MAX_FILES = 10;
   const UPLOAD_GROUP_MAX_BYTES = 20 * 1024 * 1024;
   const UPLOAD_SINGLE_FILE_MAX_BYTES = 24 * 1024 * 1024;
-  const message = text => $('message').textContent = text;
+  // Pop-up messages: successes fade after 6 s, errors stay until closed.
+  // A `key` updates one pop-up in place (for progress) instead of stacking new ones.
+  function message(text, kind, key) {
+    const error = kind === 'error' || (kind == null && /failed|could not|stopped|error/i.test(text));
+    let toast = key ? document.querySelector('.toast[data-key="' + key + '"]') : null;
+    if (toast) clearTimeout(Number(toast.dataset.timer)); else toast = document.createElement('div');
+    if (key) toast.dataset.key = key;
+    toast.className = 'toast' + (error ? ' error' : '');
+    toast.textContent = text;
+    const close = document.createElement('button');
+    close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label', 'Dismiss');
+    close.onclick = () => toast.remove();
+    toast.appendChild(close);
+    $('toasts').appendChild(toast);
+    while ($('toasts').children.length > 4) $('toasts').firstChild.remove();
+    if (!error) toast.dataset.timer = String(setTimeout(() => toast.remove(), 6000));
+  }
   const headers = () => ({Authorization: 'Bearer ' + $('key').value.trim()});
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
   const date = value => value ? esc(new Date(value).toLocaleString()) : '—';
@@ -249,71 +307,96 @@
     return true;
   }
 
-  function selected(value, expected) { return value === expected ? ' selected' : ''; }
+  function decisionSelect(sample) {
+    if (sample.status !== 'done') return '<span class="tiny muted">After scoring</span>';
+    const current = decisionOf(sample);
+    return '<select data-decision="' + esc(sample.sample_id) + '" aria-label="Decision for ' + esc(sample.original_name) + '">' +
+      DECISIONS.map(([value, label]) => '<option value="' + value + '"' + (value === current ? ' selected' : '') + '>' + label + '</option>').join('') +
+      '</select>';
+  }
 
-  function curationControls(sample) {
-    if (sample.status !== 'done') return '<span class="tiny muted">Available after successful scoring.</span>';
-    const status = sample.curation_status || 'needs_label_review';
-    const split = sample.dataset_split || '';
-    return '<div class="curation">' +
-      '<select data-curation-status="' + esc(sample.sample_id) + '" aria-label="Curation decision for ' + esc(sample.original_name) + '">' +
-        '<option value="needs_label_review"' + selected(status, 'needs_label_review') + '>Needs label / consent review</option>' +
-        '<option value="approved_for_training"' + selected(status, 'approved_for_training') + '>Approved for training</option>' +
-        '<option value="holdout_only"' + selected(status, 'holdout_only') + '>Holdout only — never train</option>' +
-        '<option value="rejected"' + selected(status, 'rejected') + '>Rejected — do not export</option>' +
-      '</select>' +
-      '<select data-curation-split="' + esc(sample.sample_id) + '" aria-label="Dataset split for ' + esc(sample.original_name) + '">' +
-        '<option value=""' + selected(split, '') + '>No dataset split</option>' +
-        '<option value="train"' + selected(split, 'train') + '>Training split</option>' +
-        '<option value="validation"' + selected(split, 'validation') + '>Validation split</option>' +
-        '<option value="holdout"' + selected(split, 'holdout') + '>Holdout split</option>' +
-      '</select>' +
-      '<textarea data-curation-note="' + esc(sample.sample_id) + '" maxlength="2000" placeholder="Why include / exclude; consent and provenance review">' + esc(sample.curation_note || '') + '</textarea>' +
-      '<button type="button" class="link-button" data-save-curation="' + esc(sample.sample_id) + '">Save review</button></div>';
+  function sampleRow(sample) {
+    const id = esc(sample.sample_id), result = sample.result || {};
+    const open = state.expanded.has(sample.sample_id), picked = state.selected.has(sample.sample_id);
+    const score = result.verdict ? '<b>' + points(result.pct) + '</b> <span class="tiny muted">' + esc(result.verdict) + '</span>'
+      : '<span class="tiny muted">' + esc(sample.error || 'Not scored yet') + '</span>';
+    const row = '<tr data-row="' + id + '"' + (picked ? ' class="selected"' : '') + '>' +
+      '<td>' + (sample.status === 'done' ? '<input type="checkbox" data-select="' + id + '"' + (picked ? ' checked' : '') + ' aria-label="Select ' + esc(sample.original_name) + '">' : '') + '</td>' +
+      '<td><button type="button" class="play" data-play="' + id + '" title="Play">▶</button><b>' + esc(sample.original_name) + '</b></td>' +
+      '<td>' + outcomeText(sample) + '</td><td>' + score + '</td><td>' + decisionSelect(sample) + '</td>' +
+      '<td><button type="button" class="expand" data-expand="' + id + '" aria-expanded="' + open + '" title="Details">' + (open ? '▾' : '▸') + '</button></td></tr>';
+    if (!open) return row;
+    const note = sample.status === 'done'
+      ? '<textarea data-note="' + id + '" maxlength="2000" placeholder="Why include / exclude; consent and provenance review (saved when you click away)">' + esc(sample.curation_note || '') + '</textarea>'
+      : '<span class="tiny muted">Notes are available after scoring.</span>';
+    return row + '<tr class="detail" data-detail="' + id + '"><td colspan="6"><div class="detail-grid">' +
+      '<div><h3>Model scores</h3>' + modelSignals(sample.result) + '</div>' +
+      '<div><h3>Fusion evidence</h3>' + fusionEvidence(sample.result) + '<br>' + adversarialRisk(result) + '</div>' +
+      '<div><h3>Guidance</h3>' + diagnosticGuidance(sample) + '</div>' +
+      '<div><h3>Reviewer note</h3>' + note + '<br><button type="button" class="link-button" data-download="' + id + '">Download audio</button>' +
+      '<br><span class="tiny muted">' + id + ' · SHA ' + esc(result.sha256 || sample.sha256 || '—') + '</span></div>' +
+      '</div></td></tr>';
+  }
+
+  function visibleSamples() { return state.active ? (state.active.samples || []).filter(sampleVisible) : []; }
+
+  function updateBulkBar() {
+    const shown = new Set(visibleSamples().map(s => s.sample_id));
+    const picked = [...state.selected].filter(id => shown.has(id));
+    const selectable = visibleSamples().filter(s => s.status === 'done');
+    $('bulk-count').textContent = picked.length + ' selected' + (picked.length < state.selected.size ? ' (' + (state.selected.size - picked.length) + ' hidden by filter, not included)' : '');
+    $('bulk-apply').disabled = !picked.length;
+    $('select-shown').checked = selectable.length > 0 && selectable.every(s => state.selected.has(s.sample_id));
   }
 
   function renderSamples() {
     const body = $('samples');
+    // Never wipe a note someone is typing; render once they click away.
+    if (body.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') { state.renderPending = true; return; }
+    state.renderPending = false;
     const batch = state.active;
-    if (!batch) { body.innerHTML = '<tr><td colspan="8" class="muted">No batch selected.</td></tr>'; return; }
-    const rows = (batch.samples || []).filter(sampleVisible);
-    if (!rows.length) { body.innerHTML = '<tr><td colspan="8" class="muted">No files match this filter.</td></tr>'; return; }
-    body.innerHTML = rows.map(sample => {
-      const result = sample.result || {};
-      const prediction = result.verdict ? '<b>' + esc(result.verdict) + '</b><br><span class="tiny">Final fake probability: ' + points(result.pct) + '</span><br>' + adversarialRisk(result) : esc(sample.error || 'Not scored yet');
-      const evidence = '<button type="button" class="link-button" data-play="' + esc(sample.sample_id) + '">Load / play audio</button><audio controls preload="none" data-player="' + esc(sample.sample_id) + '"></audio><button type="button" class="link-button" data-download="' + esc(sample.sample_id) + '">Download audio</button><br><span class="tiny muted">SHA: ' + esc(result.sha256 || sample.sha256 || '—') + '</span>';
-      return '<tr><td><b>' + esc(sample.original_name) + '</b><br><span class="tiny muted">' + esc(sample.sample_id) + '</span></td><td>' + outcomeText(sample) + '</td><td>' + prediction + '</td><td>' + modelSignals(result) + '</td><td>' + fusionEvidence(result) + '</td><td>' + diagnosticGuidance(sample) + '</td><td>' + curationControls(sample) + '</td><td>' + evidence + '</td></tr>';
-    }).join('');
+    if (!batch) { body.innerHTML = '<tr><td colspan="6" class="muted">No batch selected.</td></tr>'; updateBulkBar(); return; }
+    const rows = visibleSamples();
+    body.innerHTML = rows.length ? rows.map(sampleRow).join('') : '<tr><td colspan="6" class="muted">No files match this filter.</td></tr>';
+    updateBulkBar();
+  }
+
+  function renderBatchMeta() {
+    const batch = state.active, summary = batch.summary || {};
+    $('batch-meta').textContent = batch.name + ' · ' + batch.source + ' · known ' + (batch.label ? 'fake' : 'real') +
+      '\n' + (batch.notes || 'No provenance notes provided.') +
+      '\nStatus: ' + batch.status + ' · ' + summary.done + '/' + summary.total + ' scored · ' + summary.errors + ' processing errors' +
+      (isBusy(batch.status) ? ' · refreshing every 5 s' : '') + '.';
   }
 
   function renderRecentBatches() {
-    const total = state.batches.length;
+    const list = filterBatches(state.batches, $('batch-search').value);
+    const total = list.length;
     const pages = Math.max(1, Math.ceil(total / BATCHES_PER_PAGE));
     state.batchPage = Math.min(state.batchPage, pages - 1);
     const start = state.batchPage * BATCHES_PER_PAGE;
-    const visible = state.batches.slice(start, start + BATCHES_PER_PAGE);
+    const visible = list.slice(start, start + BATCHES_PER_PAGE);
     $('batches').innerHTML = visible.length ? visible.map(batch =>
       '<tr><td>' + date(batch.created_at) + '</td><td><b>' + esc(batch.name) + '</b><br><span class="tiny muted">' + esc(batch.batch_id) + '</span></td>' +
       '<td><span class="pill">' + esc(batch.source) + '</span></td><td>' + (batch.label ? 'Fake' : 'Real') + '</td>' +
       '<td><span class="pill">' + esc(batch.status) + '</span></td><td>' + batch.summary.done + '/' + batch.summary.total + ' complete' + (batch.summary.errors ? ', ' + batch.summary.errors + ' errors' : '') + '</td>' +
       '<td><button type="button" class="link-button" data-open="' + esc(batch.batch_id) + '">Review</button></td></tr>'
-    ).join('') : '<tr><td colspan="7" class="muted">No batches created yet.</td></tr>';
+    ).join('') : '<tr><td colspan="7" class="muted">' + (state.batches.length ? 'No batches match this search.' : 'No batches created yet.') + '</td></tr>';
     $('batch-page-label').textContent = total ? 'Showing ' + (start + 1) + '–' + Math.min(start + BATCHES_PER_PAGE, total) + ' of ' + total : 'No batches';
     $('batch-prev').disabled = state.batchPage === 0;
     $('batch-next').disabled = state.batchPage >= pages - 1;
   }
 
-  async function openBatch(batchId) {
-    const id = batchId || $('batch-selector').value;
-    if (!id) { message('Choose a batch first.'); return; }
+  // scroll: true when a person opened it; false for a background refresh.
+  async function openBatch(batchId, scroll = true) {
+    if (!batchId) return;
     try {
-      state.active = await request('/admin/evaluations/api/batches/' + encodeURIComponent(id));
-      $('batch-selector').value = state.active.batch_id;
-      const summary = state.active.summary || {};
-      $('batch-meta').textContent = state.active.name + ' · ' + state.active.source + ' · known ' + (state.active.label ? 'fake' : 'real') +
-        '\n' + (state.active.notes || 'No provenance notes provided.') +
-        '\nStatus: ' + state.active.status + ' · ' + summary.done + '/' + summary.total + ' scored · ' + summary.errors + ' processing errors.';
+      const batch = await request('/admin/evaluations/api/batches/' + encodeURIComponent(batchId));
+      if (!state.active || state.active.batch_id !== batch.batch_id) { state.selected.clear(); state.expanded.clear(); }
+      state.active = batch;
+      renderBatchMeta();
       renderSamples();
+      if (scroll) $('review-section').scrollIntoView({behavior: 'smooth', block: 'start'});
     } catch (error) { message('Could not open batch: ' + error.message); }
   }
 
@@ -331,9 +414,10 @@
     } catch (error) { message('Download failed: ' + error.message); }
   }
 
+  // One shared player above the table, so a table refresh never stops playback.
   async function playProtectedAudio(sampleId) {
-    const player = document.querySelector('[data-player="' + CSS.escape(sampleId) + '"]');
-    if (!player) return;
+    const player = $('player');
+    const sample = (state.active && state.active.samples || []).find(item => item.sample_id === sampleId);
     try {
       const response = await fetch('/admin/evaluations/api/samples/' + encodeURIComponent(sampleId) + '/audio', {headers: headers()});
       if (!response.ok) {
@@ -347,8 +431,8 @@
       const objectUrl = URL.createObjectURL(blob);
       player.dataset.objectUrl = objectUrl;
       player.src = objectUrl;
+      $('now-playing').textContent = 'Now playing: ' + (sample ? sample.original_name : sampleId);
       await player.play();
-      message('Playing reviewed evaluation audio locally in this browser tab.');
     } catch (error) { message('Audio playback failed: ' + error.message); }
   }
 
@@ -388,7 +472,7 @@
       renderWeakSpots(data[5]);
       const total = metrics.reduce((sum, item) => sum + item.n, 0);
       const mistakes = metrics.reduce((sum, item) => sum + item.incorrect, 0);
-      $('total-batches').textContent = metrics.length;
+      $('total-batches').textContent = state.batches.filter(b => b.status === 'complete' || b.status === 'complete_with_errors').length;
       $('scored-clips').textContent = total;
       $('hard-cases').textContent = mistakes;
       $('active-bundle').textContent = state.ping.active_version || '—';
@@ -410,9 +494,6 @@
         return '<tr><td>' + date(item.date) + '</td><td>' + esc(item.name) + '</td><td><span class="pill">' + esc(item.source) + '</span></td><td>' + (item.label ? 'Fake' : 'Real') + '</td><td>' + item.n + (item.errors ? ' (+' + item.errors + ' errors)' : '') + '</td><td>' + item.correct + ' / <span class="' + (item.incorrect ? 'bad' : 'good') + '">' + item.incorrect + '</span></td><td>' + result + '</td><td>' + note + '</td></tr>';
       }).join('') : '<tr><td colspan="8" class="muted">No completed candidate evaluations yet.</td></tr>';
       renderRecentBatches();
-      const previous = $('batch-selector').value;
-      $('batch-selector').innerHTML = state.batches.length ? state.batches.map(batch => '<option value="' + esc(batch.batch_id) + '">' + date(batch.created_at) + ' · ' + esc(batch.name) + ' · ' + esc(batch.source) + ' · ' + (batch.label ? 'Fake' : 'Real') + '</option>').join('') : '<option value="">No batches yet</option>';
-      if (state.batches.some(batch => batch.batch_id === previous)) $('batch-selector').value = previous;
       if (showMessage) message('Dashboard updated. Open a batch to inspect every file and hard case.');
     } catch (error) { message('Could not load dashboard: ' + error.message); }
   }
@@ -531,9 +612,97 @@
 
   $('load-dashboard').addEventListener('click', () => refreshAll());
   $('batch-prev').addEventListener('click', () => { if (state.batchPage > 0) { state.batchPage -= 1; renderRecentBatches(); } });
-  $('batch-next').addEventListener('click', () => { if ((state.batchPage + 1) * BATCHES_PER_PAGE < state.batches.length) { state.batchPage += 1; renderRecentBatches(); } });
-  $('open-batch').addEventListener('click', () => openBatch());
+  $('batch-next').addEventListener('click', () => { if ((state.batchPage + 1) * BATCHES_PER_PAGE < filterBatches(state.batches, $('batch-search').value).length) { state.batchPage += 1; renderRecentBatches(); } });
+  $('batch-search').addEventListener('input', () => { state.batchPage = 0; renderRecentBatches(); });
   $('sample-filter').addEventListener('change', renderSamples);
+  $('select-shown').addEventListener('change', event => {
+    visibleSamples().filter(s => s.status === 'done').forEach(s => event.target.checked ? state.selected.add(s.sample_id) : state.selected.delete(s.sample_id));
+    renderSamples();
+  });
+  $('samples').addEventListener('change', event => {
+    const box = event.target.closest('[data-select]');
+    if (box) {
+      box.checked ? state.selected.add(box.dataset.select) : state.selected.delete(box.dataset.select);
+      box.closest('tr').classList.toggle('selected', box.checked);
+      updateBulkBar();
+    }
+    const decision = event.target.closest('[data-decision]');
+    if (decision) saveDecision(decision.dataset.decision, decision.value);
+  });
+  // Notes save when the reviewer clicks away from the box.
+  $('samples').addEventListener('focusout', event => {
+    const note = event.target.closest('[data-note]');
+    if (!note) return;
+    const sample = state.active && state.active.samples.find(s => s.sample_id === note.dataset.note);
+    if (sample && note.value !== (sample.curation_note || '')) saveDecision(sample.sample_id, decisionOf(sample), note.value);
+    else if (state.renderPending) setTimeout(renderSamples, 0);
+  });
+
+  // Saves one clip's decision (and note) and updates only that clip and the counts.
+  async function saveDecision(sampleId, decision, note) {
+    const sample = state.active && state.active.samples.find(s => s.sample_id === sampleId);
+    if (!sample) return;
+    const map = {not_reviewed: ['needs_label_review', ''], train: ['approved_for_training', 'train'],
+                 validation: ['approved_for_training', 'validation'], holdout: ['holdout_only', 'holdout'], reject: ['rejected', '']};
+    const noteBox = document.querySelector('[data-note="' + CSS.escape(sampleId) + '"]');
+    const form = new FormData();
+    form.set('curation_status', map[decision][0]); form.set('dataset_split', map[decision][1]);
+    form.set('note', note != null ? note : (noteBox ? noteBox.value : sample.curation_note || ''));
+    try {
+      const saved = await request('/admin/evaluations/api/samples/' + encodeURIComponent(sampleId) + '/curation', {method:'POST', body:form});
+      Object.assign(sample, {curation_status: saved.curation_status, dataset_split: saved.dataset_split, curation_note: saved.curation_note});
+      renderSamples();
+      await refreshCurationSummary();
+      message('Saved: ' + sample.original_name + ' → ' + DECISIONS.find(d => d[0] === decisionOf(sample))[1] + '.', 'ok');
+    } catch (error) {
+      message('Could not save review: ' + error.message, 'error');
+      renderSamples();
+    }
+  }
+
+  async function refreshCurationSummary() {
+    const c = (await request('/admin/evaluations/api/curation-summary')).summary || {};
+    state.curation = c;
+    $('curation-summary').innerHTML = '<strong>' + (c.needs_label_review || 0) + '</strong> awaiting review · ' +
+      '<strong>' + (c.train || 0) + '</strong> train · <strong>' + (c.validation || 0) + '</strong> validation · ' +
+      '<strong>' + (c.holdout || 0) + '</strong> holdout · <strong>' + (c.rejected || 0) + '</strong> rejected.';
+  }
+
+  $('bulk-apply').addEventListener('click', async () => {
+    const shown = new Set(visibleSamples().map(s => s.sample_id));
+    const ids = [...state.selected].filter(id => shown.has(id));
+    if (!ids.length || !state.active) return;
+    const decision = $('bulk-decision').value;
+    const label = DECISIONS.find(d => d[0] === decision)[1];
+    if (decision === 'train' && !confirm('Mark ' + ids.length + ' clip(s) for TRAINING? Only do this for reviewed, consented clips.')) return;
+    $('bulk-apply').disabled = true;
+    try {
+      const out = await request('/admin/evaluations/api/curation/bulk', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({sample_ids: ids, decision, note: $('bulk-note').value})});
+      state.selected.clear(); $('bulk-note').value = '';
+      await openBatch(state.active.batch_id, false);
+      await refreshCurationSummary();
+      message(out.updated.length + ' clip(s) set to ' + label + '.' + (out.skipped.length ? ' ' + out.skipped.length + ' skipped (not scored).' : ''), 'ok');
+    } catch (error) {
+      message('Could not apply bulk decision: ' + error.message, 'error');
+      updateBulkBar();
+    }
+  });
+
+  // Auto-refresh while scoring: the open batch every 5 s, the overview every 30 s.
+  let pollTick = 0;
+  setInterval(async () => {
+    if (!$('key').value.trim() || document.hidden) return;
+    pollTick += 1;
+    const activeBusy = state.active && isBusy(state.active.status);
+    if (activeBusy) await openBatch(state.active.batch_id, false);
+    const anyBusy = activeBusy || state.batches.some(b => isBusy(b.status));
+    if (anyBusy && pollTick % 6 === 0) {
+      await refreshAll(false);
+      if (state.active && !activeBusy && state.active.status !== (state.batches.find(b => b.batch_id === state.active.batch_id) || {}).status)
+        await openBatch(state.active.batch_id, false);
+    }
+  }, 5000);
   $('download-hard-cases').addEventListener('click', () => {
     if (!state.active) { message('Open a batch first.'); return; }
     downloadProtected('/admin/evaluations/api/batches/' + encodeURIComponent(state.active.batch_id) + '/hard-cases.csv', state.active.source + '_hard_cases.csv');
@@ -543,7 +712,12 @@
     const download = event.target.closest('[data-download]');
     const play = event.target.closest('[data-play]');
     const datasetDownload = event.target.closest('[data-dataset-download]');
-    const saveCuration = event.target.closest('[data-save-curation]');
+    const expand = event.target.closest('[data-expand]');
+    if (expand) {
+      const id = expand.dataset.expand;
+      state.expanded.has(id) ? state.expanded.delete(id) : state.expanded.add(id);
+      renderSamples();
+    }
     if (review) openBatch(review.dataset.open);
     if (download) {
       const sample = (state.active && state.active.samples || []).find(item => item.sample_id === download.dataset.download);
@@ -555,23 +729,7 @@
       downloadProtected('/admin/evaluations/api/datasets/' + encodeURIComponent(datasetDownload.dataset.datasetDownload) + '/archive',
         dataset ? 'voiceguard_' + dataset.name + '_' + dataset.revision_id + '.zip' : 'voiceguard_dataset.zip');
     }
-    if (saveCuration) saveCurationDecision(saveCuration.dataset.saveCuration);
   });
-
-  async function saveCurationDecision(sampleId) {
-    const status = document.querySelector('[data-curation-status="' + CSS.escape(sampleId) + '"]');
-    const split = document.querySelector('[data-curation-split="' + CSS.escape(sampleId) + '"]');
-    const note = document.querySelector('[data-curation-note="' + CSS.escape(sampleId) + '"]');
-    if (!status || !split || !note) return;
-    try {
-      const form = new FormData();
-      form.set('curation_status', status.value); form.set('dataset_split', split.value); form.set('note', note.value);
-      await request('/admin/evaluations/api/samples/' + encodeURIComponent(sampleId) + '/curation', {method:'POST', body:form});
-      await refreshAll(false);
-      if (state.active) await openBatch(state.active.batch_id);
-      message('Reviewer decision saved. A future model change still requires offline evaluation and explicit promotion.');
-    } catch (error) { message('Could not save review: ' + error.message); }
-  }
 
   $('dataset-form').addEventListener('submit', async event => {
     event.preventDefault();
@@ -591,13 +749,13 @@
     const files = form.getAll('files'); form.delete('files');
     let batch = null, uploadedCount = 0;
     try {
-      message('Creating batch…');
+      message('Creating batch…', 'ok', 'upload');
       batch = await request('/admin/evaluations/api/batches', {method:'POST', body:form});
       const groups = uploadGroups(files);
       const uploadErrors = [], duplicates = [];
       for (let index = 0; index < groups.length; index += 1) {
         const upload = new FormData(); groups[index].forEach(file => upload.append('files', file));
-        message('Uploading group ' + (index + 1) + '/' + groups.length + ' (' + groups[index].length + ' file(s); ' + uploadedCount + '/' + files.length + ' stored)…');
+        message('Uploading group ' + (index + 1) + '/' + groups.length + ' (' + groups[index].length + ' file(s); ' + uploadedCount + '/' + files.length + ' stored)…', 'ok', 'upload');
         const response = await request('/admin/evaluations/api/batches/' + batch.batch_id + '/files', {method:'POST', body:upload});
         uploadedCount += response.uploaded.length;
         duplicates.push(...response.duplicates);
@@ -609,10 +767,10 @@
       await refreshAll(false);
       await openBatch(batch.batch_id);
       const extra = (duplicates.length ? ' ' + duplicates.length + ' duplicate(s) skipped.' : '') + (uploadErrors.length ? ' ' + uploadErrors.length + ' file(s) rejected; review their type/size.' : '');
-      message('Queued ' + uploadedCount + ' audio file(s) from ' + files.length + ' selected.' + extra + ' The review table fills as the worker scores them.');
+      message('Queued ' + uploadedCount + ' audio file(s) from ' + files.length + ' selected.' + extra + ' The review table fills as the worker scores them.', 'ok', 'upload');
     } catch (error) {
       const progress = batch && uploadedCount ? ' ' + uploadedCount + ' file(s) are safely stored in batch ' + batch.batch_id + '; do not create a duplicate batch.' : '';
-      message('Upload failed: ' + error.message + progress);
+      message('Upload failed: ' + error.message + progress, 'error', 'upload');
     }
   });
 </script></body></html>

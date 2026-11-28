@@ -220,6 +220,47 @@ def test_weak_spots_all_errors_is_never_weak(evaluation_store):
     assert cell["n"] == 0 and cell["errors"] == 1 and cell["rate"] is None and cell["weak"] is False
 
 
+def _sample_ids(e, batch_id):
+    return [s["sample_id"] for s in e.get_batch(batch_id, include_samples=True)["samples"]]
+
+
+def test_bulk_curation_applies_decision_and_keeps_notes(evaluation_store):
+    e = evaluation_store
+    ids = _sample_ids(e, _scored_batch(e, "fake_hausa__whatsapp", 1, 2, total=3))
+    e.update_curation(ids[0], "rejected", note="speaker withdrew")
+    out = e.bulk_curation(ids, "train")
+    assert out == {"updated": ids, "skipped": []}
+    samples = {s["sample_id"]: s for s in e.get_batch(e.get_sample(ids[0])["batch_id"], include_samples=True)["samples"]}
+    assert all(samples[i]["curation_status"] == "approved_for_training" and samples[i]["dataset_split"] == "train" for i in ids)
+    assert samples[ids[0]]["curation_note"] == "speaker withdrew"         # empty bulk note keeps notes
+    e.bulk_curation(ids[:2], "holdout", "future certification")
+    samples = {s["sample_id"]: s for s in e.get_batch(e.get_sample(ids[0])["batch_id"], include_samples=True)["samples"]}
+    assert samples[ids[0]]["dataset_split"] == "holdout" and samples[ids[0]]["curation_status"] == "holdout_only"
+    assert samples[ids[0]]["curation_note"] == "future certification"
+    assert samples[ids[2]]["dataset_split"] == "train"
+    e.bulk_curation([ids[2]], "not_reviewed")
+    assert e.get_sample_public(ids[2])["curation_status"] == "needs_label_review"
+
+
+def test_bulk_curation_skips_unscored_and_unknown(evaluation_store):
+    e = evaluation_store
+    scored = _sample_ids(e, _scored_batch(e, "fake_pidgin__clean", 1, 1, total=1))
+    pending = e.create_batch("k_admin", "Pending", "fake_pidgin__replay", 1)
+    waiting = e.add_upload(pending["batch_id"], "w.wav", io.BytesIO(b"waiting clip"), 1024)["sample_id"]
+    out = e.bulk_curation(scored + [waiting, "es_missing"], "validation")
+    assert out["updated"] == scored
+    assert [s["sample_id"] for s in out["skipped"]] == [waiting, "es_missing"]
+    assert "scored" in out["skipped"][0]["reason"] and "not found" in out["skipped"][1]["reason"]
+
+
+def test_bulk_curation_rejects_bad_decision_and_too_many(evaluation_store):
+    e = evaluation_store
+    with pytest.raises(ValueError, match="decision"):
+        e.bulk_curation(["es_x"], "approve")
+    with pytest.raises(ValueError, match="1000"):
+        e.bulk_curation(["es_x"] * 1001, "train")
+
+
 def test_curation_rejects_unscored_clips_and_bad_training_split(evaluation_store):
     e = evaluation_store
     batch = e.create_batch("k_admin", "Awaiting scoring", "awaiting_scoring", 0)
