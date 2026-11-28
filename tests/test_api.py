@@ -136,6 +136,13 @@ def test_weak_spots_requires_admin(client, auth_key, admin_key):
     assert r.status_code == 200 and set(r.json()) == {"channels", "rows"}
 
 
+def test_retrain_advice_requires_admin(client, auth_key, admin_key):
+    url = "/admin/evaluations/api/retrain-advice?set=hausa&channel=whatsapp"
+    assert client.get(url, headers=_hdr(auth_key)).status_code == 403
+    r = client.get(url, headers=_hdr(admin_key))
+    assert r.status_code == 200 and r.json()["scope"] == {"set": "hausa", "channel": "whatsapp"}
+
+
 def test_bulk_curation_endpoint(client, auth_key, admin_key):
     url = "/admin/evaluations/api/curation/bulk"
     body = {"sample_ids": ["es_missing"], "decision": "train"}

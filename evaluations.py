@@ -826,6 +826,138 @@ def _is_weak(label, rate, clean_rate):
     return rate >= clean_rate + WEAK_DROP - _EPS if clean_rate is not None else rate > WEAK_MAX_FP
 
 
+def _latest_batches(conn):
+    """{source: batch row} for the latest completed batch of every source."""
+    batches = conn.execute("""
+        SELECT batch_id, source, label FROM evaluation_batches
+        WHERE status IN ('complete','complete_with_errors')
+        ORDER BY COALESCE(finished_at, created_at), created_at, rowid
+    """).fetchall()
+    return {b["source"]: b for b in batches}
+
+
+SAYS_FAKE = 50.0             # component scores are percentages
+ADVICE_MIN_CASES = 20
+CAUSES = {
+    "stage1": ("Stage 1 decided it", None,
+               "The LCNN screener settled the clip early, so AASIST, Wav2Vec2 and RawNet3 never ran. "
+               "The Kaggle notebook does not retrain the screener; review its threshold (cascade band)."),
+    "w2v_missed": ("Wav2Vec2 missed it, AASIST/RawNet3 caught it", "wav2vec",
+                   "Another model said fake, but Wav2Vec2 (about 95% of the fusion weight) said real."),
+    "all_missed": ("Every model missed it", "wav2vec",
+                   "No model recognised this fake: a new kind of attack. Retrain Wav2Vec2 and collect more examples like it."),
+    "fusion": ("Fusion / calibration", "wav2vec",
+               "The individual models pointed the right way but the final score did not. Any retrain refits the fusion."),
+    "w2v_false_alarm": ("Wav2Vec2 false alarm", "wav2vec", "A real clip that Wav2Vec2 scored as fake."),
+    "aasist_false_alarm": ("AASIST false alarm", "aasist",
+                           "A real clip that AASIST scored as fake while Wav2Vec2 said real."),
+    "incomplete": ("Missing model scores", None,
+                   "The clip reached stage 2 but Wav2Vec2's score was not recorded; re-run the batch."),
+}
+
+
+def _score(result, key):
+    try:
+        return float(result.get(key))
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_miss(label, result):
+    """Cause of one hard case, or None if the clip was handled correctly."""
+    if sample_outcome(label, "done", result).get("correct") is not False:
+        return None
+    if (result.get("cascade") or {}).get("stage2_chunks") == 0:
+        return "stage1"
+    w2v, aasist, rawnet = (_score(result, k) for k in ("w2v", "aasist", "rawnet"))
+    if w2v is None:
+        return "incomplete"
+    if label == 1:
+        if w2v >= SAYS_FAKE:
+            return "fusion"
+        if (aasist or 0) >= SAYS_FAKE or (rawnet or 0) >= SAYS_FAKE:
+            return "w2v_missed"
+        return "all_missed"
+    if w2v >= SAYS_FAKE:
+        return "w2v_false_alarm"
+    if (aasist or 0) >= SAYS_FAKE:
+        return "aasist_false_alarm"
+    return "fusion"
+
+
+def _advice_text(counts, total):
+    if total < ADVICE_MIN_CASES:
+        return None, (f"Not enough evidence yet: {total} hard case(s); test at least {ADVICE_MIN_CASES} "
+                      "before choosing what to retrain.")
+    if counts.get("stage1", 0) / total >= 0.5:
+        return None, (f"Don't retrain yet: {counts['stage1']} of {total} hard cases were settled by the stage-1 "
+                      "screener before the big models ran. Review the LCNN screener threshold first.")
+    by_target = {"wav2vec": 0, "aasist": 0}
+    for cause, n in counts.items():
+        target = CAUSES[cause][1]
+        if target:
+            by_target[target] += n
+    if not any(by_target.values()):
+        return None, "No retrainable cause found; re-run the batches with missing scores."
+    primary = max(("wav2vec", "aasist"), key=lambda t: by_target[t])      # ties -> wav2vec
+    other = "aasist" if primary == "wav2vec" else "wav2vec"
+    text = (f'Set TRAIN = ["{primary}"] in the Kaggle notebook: {by_target[primary]} of {total} hard cases '
+            f"({by_target[primary] / total:.0%}) point to {'Wav2Vec2' if primary == 'wav2vec' else 'AASIST'}.")
+    if by_target[other] / total >= 0.25:
+        text += (f' {by_target[other]} ({by_target[other] / total:.0%}) point to '
+                 f"{'AASIST' if other == 'aasist' else 'Wav2Vec2'}: try TRAIN = [\"{other}\"] as a separate run "
+                 "afterwards, so you know which change helped.")
+    if counts.get("all_missed", 0) / total >= 0.3:
+        text += " Many fakes fooled every model: approve more examples of that attack for training."
+    return [primary], text
+
+
+def retrain_advice(set_=None, channel=None):
+    """Group hard cases by cause and recommend the retrain notebook's TRAIN setting.
+
+    Advice only: it never starts training. Uses the latest completed batch per source.
+    """
+    init_db()
+    set_, channel = (set_ or None), (channel or None)
+    scored = fake_misses = real_fps = 0
+    clips = {}
+    conn = _connect()
+    try:
+        for source, b in _latest_batches(conn).items():
+            s_set, s_channel = parse_source(source)
+            if (set_ and s_set != set_) or (channel and s_channel != channel):
+                continue
+            for s in conn.execute("SELECT sample_id, original_name, status, result_json FROM evaluation_samples "
+                                  "WHERE batch_id=? ORDER BY created_at, rowid", (b["batch_id"],)).fetchall():
+                if s["status"] != "done":
+                    continue
+                try:
+                    result = json.loads(s["result_json"])
+                except Exception:
+                    continue
+                scored += 1
+                cause = classify_miss(b["label"], result)
+                if cause is None:
+                    continue
+                if b["label"] == 1:
+                    fake_misses += 1
+                else:
+                    real_fps += 1
+                clips.setdefault(cause, []).append({"sample_id": s["sample_id"], "batch_id": b["batch_id"],
+                                                    "original_name": s["original_name"], "source": source})
+    finally:
+        conn.close()
+    total = fake_misses + real_fps
+    counts = {cause: len(items) for cause, items in clips.items()}
+    causes = [{"cause": cause, "title": CAUSES[cause][0], "count": n, "share": n / total,
+               "train": CAUSES[cause][1], "explanation": CAUSES[cause][2], "clips": clips[cause][:50]}
+              for cause, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    train, text = _advice_text(counts, total)
+    return {"scope": {"set": set_, "channel": channel}, "scored": scored, "hard_cases": total,
+            "fake_misses": fake_misses, "real_false_positives": real_fps, "causes": causes,
+            "recommendation": {"train": train, "text": text}}
+
+
 def weak_spots():
     """Set x channel grid of deployed catch (fakes) / false-positive (reals) rates.
 
@@ -835,12 +967,7 @@ def weak_spots():
     init_db()
     conn = _connect()
     try:
-        batches = conn.execute("""
-            SELECT batch_id, source, label FROM evaluation_batches
-            WHERE status IN ('complete','complete_with_errors')
-            ORDER BY COALESCE(finished_at, created_at), created_at, rowid
-        """).fetchall()
-        latest = {b["source"]: b for b in batches}
+        latest = _latest_batches(conn)
         rows, channels = {}, set()
         for source, b in latest.items():
             n = errors = flagged = 0

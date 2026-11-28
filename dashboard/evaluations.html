@@ -38,6 +38,10 @@
     #toasts { position:fixed; right:18px; bottom:18px; display:flex; flex-direction:column; gap:8px; max-width:420px; z-index:10; }
     .toast { padding:10px 34px 10px 12px; border-radius:8px; background:#1f2b40; border:1px solid var(--line); border-left:4px solid var(--good); position:relative; white-space:pre-wrap; box-shadow:0 6px 20px rgba(0,0,0,.4); font-size:14px; }
     .toast.error { border-left-color:var(--bad); } .toast button { position:absolute; top:4px; right:4px; width:auto; margin:0; padding:2px 7px; background:transparent; border:0; color:var(--muted); }
+    .advice { margin:12px 0; padding:12px 14px; border-radius:8px; border-left:4px solid var(--blue); background:#14213a; font-size:15px; }
+    .advice.hold { border-left-color:var(--warn); } .advice b { color:#dbeafe; }
+    .share { display:inline-block; height:8px; background:var(--blue); border-radius:4px; vertical-align:middle; margin-left:6px; }
+    .clip-list { margin:6px 0 0; padding-left:18px; font-size:12px; } .clip-list a { color:#bfdbfe; cursor:pointer; text-decoration:underline; }
     .diagnostic { min-width:265px; max-width:340px; font-size:12px; line-height:1.42; } .diagnostic b { color:#dbeafe; } .risk { display:inline-block; margin-top:5px; padding:3px 6px; border-radius:6px; background:#243247; font-size:12px; } audio { display:block; width:210px; max-width:100%; margin-top:6px; }
   </style>
 </head>
@@ -90,6 +94,17 @@
     <p class="muted tiny">Latest scored batch per source. Fake rows show the catch rate, real rows the false-positive rate. <b class="bad">Red</b> = at least 10 points worse than the same set's clean clips (or, with no clean batch, catch below 70% / false positives above 10%). Click a cell to review its clips.</p>
     <div class="scroll"><table class="spots"><thead id="spots-head"><tr><th>Set</th></tr></thead>
     <tbody id="spots-body"><tr><td class="muted">Enter the admin key, then load dashboard.</td></tr></tbody></table></div>
+  </section>
+
+  <section class="card wide"><h2>What to retrain</h2>
+    <p class="muted tiny">Sorts every hard case (missed fake or flagged real) by which model caused it, using the latest scored batch per source, and suggests the Kaggle notebook's <code>TRAIN</code> setting. Advice only: it never starts training, and the notebook's gate still decides whether a new model ships.</p>
+    <div class="toolbar">
+      <label>Set <select id="advice-set"><option value="">All sets</option></select></label>
+      <label>Channel <select id="advice-channel"><option value="">All channels</option></select></label>
+    </div>
+    <div id="advice-recommendation" class="advice">Load the dashboard to see a recommendation.</div>
+    <div class="scroll"><table><thead><tr><th>Cause</th><th>Hard cases</th><th>What it means</th><th>TRAIN</th></tr></thead>
+    <tbody id="advice-causes"></tbody></table></div>
   </section>
 
   <section class="card wide"><h2>Category performance by evaluation date</h2>
@@ -202,6 +217,13 @@
   }
 
   function isBusy(status) { return status === 'queued' || status === 'running'; }
+
+  function adviceQuery(set, channel) {
+    const parts = [];
+    if (set) parts.push('set=' + encodeURIComponent(set));
+    if (channel) parts.push('channel=' + encodeURIComponent(channel));
+    return parts.length ? '?' + parts.join('&') : '';
+  }
   // </pure-helpers>
 
   const $ = id => document.getElementById(id);
@@ -470,6 +492,8 @@
       const metrics = data[0].metrics; state.batches = data[1].batches; state.ping = data[2];
       state.curation = data[3].summary; state.datasets = data[4].datasets;
       renderWeakSpots(data[5]);
+      fillAdviceScope(data[5]);
+      await loadAdvice();
       const total = metrics.reduce((sum, item) => sum + item.n, 0);
       const mistakes = metrics.reduce((sum, item) => sum + item.incorrect, 0);
       $('total-batches').textContent = state.batches.filter(b => b.status === 'complete' || b.status === 'complete_with_errors').length;
@@ -519,6 +543,38 @@
       }).join('') + '</tr>';
     }).join('');
   }
+
+  // ── What to retrain ──
+  function fillAdviceScope(spots) {
+    const fill = (id, values, all) => {
+      const select = $(id), current = select.value;
+      select.innerHTML = '<option value="">' + all + '</option>' + values.map(v => '<option value="' + esc(v) + '">' + esc(v) + '</option>').join('');
+      if (values.includes(current)) select.value = current;
+    };
+    fill('advice-set', [...new Set((spots.rows || []).map(r => r.set))].sort(), 'All sets');
+    fill('advice-channel', spots.channels || [], 'All channels');
+  }
+
+  async function loadAdvice() {
+    try {
+      const advice = await request('/admin/evaluations/api/retrain-advice' + adviceQuery($('advice-set').value, $('advice-channel').value));
+      const rec = advice.recommendation;
+      $('advice-recommendation').className = 'advice' + (rec.train ? '' : ' hold');
+      $('advice-recommendation').innerHTML = '<b>' + esc(rec.text) + '</b><br><span class="tiny muted">' + advice.scored + ' scored clips · ' +
+        advice.fake_misses + ' missed fakes · ' + advice.real_false_positives + ' flagged reals</span>';
+      $('advice-causes').innerHTML = advice.causes.length ? advice.causes.map(c =>
+        '<tr><td><b>' + esc(c.title) + '</b>' +
+          '<details><summary class="tiny muted">' + c.clips.length + (c.count > c.clips.length ? ' of ' + c.count : '') + ' clip(s)</summary><ul class="clip-list">' +
+          c.clips.map(clip => '<li><a data-open="' + esc(clip.batch_id) + '">' + esc(clip.original_name) + '</a> <span class="muted">' + esc(clip.source) + '</span></li>').join('') +
+          '</ul></details></td>' +
+        '<td>' + c.count + ' <span class="tiny muted">(' + Math.round(c.share * 100) + '%)</span><span class="share" style="width:' + Math.max(2, Math.round(c.share * 120)) + 'px"></span></td>' +
+        '<td class="tiny">' + esc(c.explanation) + '</td>' +
+        '<td>' + (c.train ? '<code>["' + esc(c.train) + '"]</code>' : '<span class="muted">—</span>') + '</td></tr>'
+      ).join('') : '<tr><td colspan="4" class="muted">No hard cases in this scope.</td></tr>';
+    } catch (error) { message('Could not load retrain advice: ' + error.message, 'error'); }
+  }
+  $('advice-set').addEventListener('change', loadAdvice);
+  $('advice-channel').addEventListener('change', loadAdvice);
 
   // ── Stress-set folder upload ──
   const folderState = { groups: [] };

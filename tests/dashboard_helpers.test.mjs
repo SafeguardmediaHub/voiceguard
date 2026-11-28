@@ -10,7 +10,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(path.join(here, '..', 'dashboard', 'evaluations.html'), 'utf8');
 const block = html.match(/\/\/ <pure-helpers>([\s\S]*?)\/\/ <\/pure-helpers>/);
 assert.ok(block, 'pure-helpers block not found in evaluations.html');
-const H = new Function(block[1] + '\nreturn { groupFolderFiles, planFolder, cellClass, decisionOf, filterBatches, isBusy };')();
+const H = new Function(block[1] + '\nreturn { groupFolderFiles, planFolder, cellClass, decisionOf, filterBatches, isBusy, adviceQuery };')();
+
+test('adviceQuery builds the scope query string', () => {
+  assert.equal(H.adviceQuery('', ''), '');
+  assert.equal(H.adviceQuery('hausa', ''), '?set=hausa');
+  assert.equal(H.adviceQuery('', 'phone_gsm'), '?channel=phone_gsm');
+  assert.equal(H.adviceQuery('a b', 'x&y'), '?set=a%20b&channel=x%26y');
+});
 
 const f = (rel, size = 10) => ({ name: rel.split('/').pop(), webkitRelativePath: rel, size });
 

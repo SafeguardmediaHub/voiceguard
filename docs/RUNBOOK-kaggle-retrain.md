@@ -44,6 +44,11 @@ If Kaggle restarts the session, just **Run All** again: finished stages are skip
 | `["aasist"]` | AASIST (fine-tuned) + fusion; Wav2Vec2 kept as production | +30–60 min |
 | `["wav2vec", "aasist"]` | both + fusion | +30–60 min |
 
+**Not sure? Ask the dashboard.** The *What to retrain* card on `/admin/evaluations` sorts
+every hard case by the model that caused it (for a set, a channel, or everything) and
+suggests the `TRAIN` value, or tells you retraining won't help (e.g. the stage-1 screener
+decided most misses). It needs at least 20 hard cases.
+
 Start with the default: the fusion gives Wav2Vec2 ~95% of the weight, so that is
 where missed fakes are usually fixed. Try `"aasist"` when AASIST itself is the
 problem — for example the report or dashboard shows AASIST scoring real clips as

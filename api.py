@@ -487,6 +487,12 @@ def evaluation_weak_spots(client: dict = Depends(require_evaluation_admin)):
     return _json_safe(evaluations.weak_spots())
 
 
+@app.get("/admin/evaluations/api/retrain-advice")
+def evaluation_retrain_advice(set: str = "", channel: str = "", client: dict = Depends(require_evaluation_admin)):
+    """Hard cases grouped by cause, with a TRAIN recommendation. Advice only."""
+    return _json_safe(evaluations.retrain_advice(set or None, channel or None))
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=7860)

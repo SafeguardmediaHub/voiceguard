@@ -261,6 +261,78 @@ def test_bulk_curation_rejects_bad_decision_and_too_many(evaluation_store):
         e.bulk_curation(["es_x"] * 1001, "train")
 
 
+def _res(verdict, w2v=None, aasist=None, rawnet=None, stage2=1):
+    return {"verdict": verdict, "w2v": w2v, "aasist": aasist, "rawnet": rawnet, "cascade": {"stage2_chunks": stage2}}
+
+
+def test_classify_miss_causes(evaluation_store):
+    c = evaluation_store.classify_miss
+    assert c(1, _res("AUTO_FAKE", 90, 90, 90)) is None                     # correct: not a hard case
+    assert c(1, _res("AUTO_REAL", stage2=0)) == "stage1"
+    assert c(1, _res("AUTO_REAL", None, 80, 10)) == "incomplete"
+    assert c(1, _res("AUTO_REAL", 70, 10, 10)) == "fusion"
+    assert c(1, _res("AUTO_REAL", 10, 80, 10)) == "w2v_missed"
+    assert c(1, _res("AUTO_REAL", 10, 10, 60)) == "w2v_missed"
+    assert c(1, _res("AUTO_REAL", 10, 20, 30)) == "all_missed"
+    assert c(0, _res("AUTO_FAKE", stage2=0)) == "stage1"
+    assert c(0, _res("AUTO_FAKE", 80, 10, 10)) == "w2v_false_alarm"
+    assert c(0, _res("AUTO_FAKE", 20, 90, 10)) == "aasist_false_alarm"
+    assert c(0, _res("AUTO_FAKE", 20, 30, 40)) == "fusion"
+
+
+def _advice_batch(e, source, label, results):
+    batch = e.create_batch("k_admin", "Advice " + source, source, label)
+    for i, _ in enumerate(results):
+        e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(f"adv|{source}|{i}|{batch['batch_id']}".encode()), 1024)
+    e.start_batch(batch["batch_id"])
+    for result in results:
+        e.complete_sample(e.claim_next_sample()["sample_id"], result)
+    return batch["batch_id"]
+
+
+def test_retrain_advice_recommends_wav2vec(evaluation_store):
+    e = evaluation_store
+    _advice_batch(e, "fake_hausa__phone_gsm", 1, [_res("AUTO_REAL", 10, 85, 20)] * 18 + [_res("AUTO_REAL", 10, 10, 10)] * 4
+                  + [_res("AUTO_FAKE", 95, 95, 95)] * 10)
+    a = e.retrain_advice()
+    assert a["scored"] == 32 and a["hard_cases"] == 22 and a["fake_misses"] == 22 and a["real_false_positives"] == 0
+    assert [c["cause"] for c in a["causes"]] == ["w2v_missed", "all_missed"]
+    assert a["causes"][0]["count"] == 18 and abs(a["causes"][0]["share"] - 18 / 22) < 1e-9
+    assert a["causes"][0]["train"] == "wav2vec" and len(a["causes"][0]["clips"]) == 18
+    assert a["recommendation"]["train"] == ["wav2vec"]
+    assert 'TRAIN = ["wav2vec"]' in a["recommendation"]["text"]
+
+
+def test_retrain_advice_aasist_false_alarms(evaluation_store):
+    e = evaluation_store
+    _advice_batch(e, "real_podcast__whatsapp", 0, [_res("AUTO_FAKE", 20, 90, 10)] * 14 + [_res("AUTO_FAKE", 80, 10, 10)] * 8)
+    a = e.retrain_advice()
+    assert a["real_false_positives"] == 22
+    assert a["recommendation"]["train"] == ["aasist"]
+    assert "wav2vec" in a["recommendation"]["text"]                            # 8/22 >= 25%: mentioned as second run
+
+
+def test_retrain_advice_stage1_dominant(evaluation_store):
+    e = evaluation_store
+    _advice_batch(e, "fake_english__clean", 1, [_res("AUTO_REAL", stage2=0)] * 15 + [_res("AUTO_REAL", 10, 80, 10)] * 6)
+    a = e.retrain_advice()
+    assert a["recommendation"]["train"] is None
+    assert "screener" in a["recommendation"]["text"].lower()
+
+
+def test_retrain_advice_not_enough_evidence_and_scope(evaluation_store):
+    e = evaluation_store
+    assert e.retrain_advice()["recommendation"]["train"] is None
+    _advice_batch(e, "fake_hausa__whatsapp", 1, [_res("AUTO_REAL", 10, 85, 20)] * 21)
+    _advice_batch(e, "fake_hausa__whatsapp", 1, [_res("AUTO_REAL", 10, 85, 20)] * 3)   # re-test: only this counts
+    _advice_batch(e, "fake_arabic__replay", 1, [_res("AUTO_REAL", 10, 85, 20)] * 21)
+    assert e.retrain_advice(set_="hausa")["hard_cases"] == 3
+    assert "not enough" in e.retrain_advice(set_="hausa")["recommendation"]["text"].lower()
+    assert e.retrain_advice(channel="replay")["hard_cases"] == 21
+    assert e.retrain_advice(set_="nope")["hard_cases"] == 0
+    assert e.retrain_advice()["scope"] == {"set": None, "channel": None}
+
+
 def test_curation_rejects_unscored_clips_and_bad_training_split(evaluation_store):
     e = evaluation_store
     batch = e.create_batch("k_admin", "Awaiting scoring", "awaiting_scoring", 0)
