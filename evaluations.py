@@ -494,7 +494,7 @@ def list_batches(limit=50):
     init_db()
     conn = _connect()
     try:
-        rows = conn.execute("SELECT * FROM evaluation_batches ORDER BY created_at DESC LIMIT ?", (max(1, min(int(limit), 200)),)).fetchall()
+        rows = conn.execute("SELECT * FROM evaluation_batches ORDER BY created_at DESC LIMIT ?", (max(1, min(int(limit), 1000)),)).fetchall()
         batches = []
         for row in rows:
             b = dict(row)
@@ -753,6 +753,77 @@ def metrics(limit=100):
         return result[:limit]
     finally:
         conn.close()
+
+
+WEAK_DROP = 0.10            # 10 pp worse than the same set's clean clips
+WEAK_MIN_CATCH = 0.70       # fallback when a set has no clean batch
+WEAK_MAX_FP = 0.10
+_EPS = 1e-9
+
+
+def parse_source(source):
+    """'fake_hausa__phone_gsm' -> ('hausa', 'phone_gsm'); no '__' -> channel 'clean'."""
+    for prefix in ("real_", "fake_"):
+        if source.startswith(prefix):
+            source = source[len(prefix):]
+            break
+    set_, sep, channel = source.partition("__")
+    return set_, (channel if sep and channel else "clean")
+
+
+def _is_weak(label, rate, clean_rate):
+    if rate is None:
+        return False
+    if label == 1:
+        return rate <= clean_rate - WEAK_DROP + _EPS if clean_rate is not None else rate < WEAK_MIN_CATCH
+    return rate >= clean_rate + WEAK_DROP - _EPS if clean_rate is not None else rate > WEAK_MAX_FP
+
+
+def weak_spots():
+    """Set x channel grid of deployed catch (fakes) / false-positive (reals) rates.
+
+    Uses the latest completed batch per source, so a re-test after a model change
+    replaces the old cell instead of being averaged with it.
+    """
+    init_db()
+    conn = _connect()
+    try:
+        batches = conn.execute("""
+            SELECT batch_id, source, label FROM evaluation_batches
+            WHERE status IN ('complete','complete_with_errors')
+            ORDER BY COALESCE(finished_at, created_at), created_at, rowid
+        """).fetchall()
+        latest = {b["source"]: b for b in batches}
+        rows, channels = {}, set()
+        for source, b in latest.items():
+            n = errors = flagged = 0
+            for s in conn.execute("SELECT status, result_json FROM evaluation_samples WHERE batch_id=?",
+                                  (b["batch_id"],)).fetchall():
+                if s["status"] != "done":
+                    errors += 1
+                    continue
+                try:
+                    result = json.loads(s["result_json"])
+                except Exception:
+                    errors += 1
+                    continue
+                n += 1
+                flagged += int(sample_outcome(b["label"], s["status"], result).get("predicted_label") == 1)
+            set_, channel = parse_source(source)
+            channels.add(channel)
+            row = rows.setdefault((set_, b["label"]), {"set": set_, "label": b["label"], "cells": {}})
+            row["cells"][channel] = {"rate": flagged / n if n else None, "n": n, "errors": errors,
+                                     "batch_id": b["batch_id"], "source": source}
+    finally:
+        conn.close()
+    for row in rows.values():
+        clean = row["cells"].get("clean")
+        clean_rate = clean["rate"] if clean else None
+        for channel, cell in row["cells"].items():
+            # The clean cell itself is judged against the absolute limits.
+            cell["weak"] = _is_weak(row["label"], cell["rate"], None if channel == "clean" else clean_rate)
+    ordered = sorted(rows.values(), key=lambda r: (r["set"], -r["label"]))
+    return {"channels": sorted(channels, key=lambda c: (c != "clean", c)), "rows": ordered}
 
 
 def requeue_stale(older_than_seconds=1800):

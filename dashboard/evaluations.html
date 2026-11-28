@@ -11,7 +11,7 @@
     p,.muted { color:var(--muted); } .notice { border-left:4px solid var(--warn); padding:10px 12px; background:#2b2414; margin:18px 0; }
     .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:16px; } .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px; }
     label { display:block; margin:10px 0 5px; font-weight:600; } input,textarea,select,button { width:100%; padding:9px 10px; border-radius:6px; border:1px solid var(--line); color:var(--text); background:#0f172a; }
-    textarea { min-height:70px; resize:vertical; } button { cursor:pointer; font-weight:700; background:#1d4ed8; border-color:#2563eb; margin-top:14px; } button:hover { background:#2563eb; }
+    textarea { min-height:70px; resize:vertical; } button { cursor:pointer; font-weight:700; background:#1d4ed8; border-color:#2563eb; margin-top:14px; } button:hover { background:#2563eb; } button:disabled { opacity:.45; cursor:not-allowed; }
     table { width:100%; border-collapse:collapse; font-size:14px; } th,td { text-align:left; padding:10px 7px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); }
     .pill { display:inline-block; padding:2px 7px; border-radius:999px; font-size:12px; background:#243247; } .good { color:var(--good); } .warn { color:var(--warn); } .bad { color:var(--bad); }
     #message { white-space:pre-wrap; min-height:22px; } .wide { margin-top:16px; } code { color:#bfdbfe; }
@@ -22,6 +22,11 @@
     .model-grid { display:grid; grid-template-columns:repeat(2,minmax(86px,1fr)); gap:3px 8px; font-size:12px; min-width:185px; }.model-grid span { color:var(--muted); }.model-grid b { color:var(--text); }
     .tiny { font-size:12px; } .link-button { width:auto; margin:0; padding:5px 8px; font-size:12px; } .empty { color:var(--muted); }
     .curation { min-width:210px; } .curation select, .curation textarea { font-size:12px; padding:5px; margin:0 0 5px; width:100%; } .curation textarea { min-height:45px; } .dataset-summary { margin:8px 0 14px; color:var(--muted); }
+    .spots td, .spots th { text-align:center; padding:6px 5px; white-space:nowrap; } .spots td:first-child, .spots th:first-child { text-align:left; }
+    .spots .cell { cursor:pointer; border-radius:6px; } .spots .cell:hover { outline:1px solid var(--blue); }
+    .spots .cell b { display:block; font-size:14px; } .spots .cell span { font-size:11px; color:var(--muted); }
+    .spots .weak { background:#4c1d2a; } .spots .weak b { color:var(--bad); } .spots .ok b { color:var(--good); } .spots .empty { color:var(--muted); cursor:default; }
+    .folder-list { max-height:260px; overflow:auto; margin-top:10px; } .folder-list td { padding:5px 7px; } .folder-list input { width:auto; }
     .diagnostic { min-width:265px; max-width:340px; font-size:12px; line-height:1.42; } .diagnostic b { color:#dbeafe; } .risk { display:inline-block; margin-top:5px; padding:3px 6px; border-radius:6px; background:#243247; font-size:12px; } audio { display:block; width:210px; max-width:100%; margin-top:6px; }
   </style>
 </head>
@@ -53,11 +58,27 @@
   </div>
   <p id="message" role="status"></p>
 
+  <section class="card wide"><h2>Upload a stress-set folder</h2>
+    <p class="muted">Pick the <code>stress_set</code> folder made by <code>scripts/make_stress_set.py</code>. Each subfolder becomes one batch: source = folder name, label from its <code>real_</code> / <code>fake_</code> prefix. Folders already scored are skipped and an interrupted upload resumes, so it is safe to run again.</p>
+    <label>Stress-set folder <input id="folder-input" type="file" webkitdirectory directory multiple></label>
+    <p id="folder-summary" class="muted tiny"></p>
+    <div class="folder-list scroll"><table><thead><tr><th><input type="checkbox" id="folder-all" checked aria-label="Select all folders"></th><th>Folder (source)</th><th>Label</th><th>Files</th><th>Status</th></tr></thead>
+    <tbody id="folder-rows"><tr><td colspan="5" class="muted">No folder chosen.</td></tr></tbody></table></div>
+    <div class="toolbar"><button type="button" id="folder-upload" disabled>Upload ticked folders</button></div>
+    <p id="folder-status" class="tiny" role="status"></p>
+  </section>
+
   <section class="grid summary" aria-label="Evaluation overview">
     <div class="card metric"><span class="muted">Completed batches</span><b id="total-batches">—</b></div>
     <div class="card metric"><span class="muted">Scored clips</span><b id="scored-clips">—</b></div>
     <div class="card metric"><span class="muted">Hard cases</span><b id="hard-cases">—</b><span class="muted tiny">False negatives + false positives</span></div>
     <div class="card metric"><span class="muted">Active bundle</span><b id="active-bundle">—</b><span class="muted tiny">Model scores appear in each file review</span></div>
+  </section>
+
+  <section class="card wide"><h2>Weak spots by channel</h2>
+    <p class="muted tiny">Latest scored batch per source. Fake rows show the catch rate, real rows the false-positive rate. <b class="bad">Red</b> = at least 10 points worse than the same set's clean clips (or, with no clean batch, catch below 70% / false positives above 10%). Click a cell to review its clips.</p>
+    <div class="scroll"><table class="spots"><thead id="spots-head"><tr><th>Set</th></tr></thead>
+    <tbody id="spots-body"><tr><td class="muted">Enter the admin key, then load dashboard.</td></tr></tbody></table></div>
   </section>
 
   <section class="card wide"><h2>Category performance by evaluation date</h2>
@@ -98,6 +119,50 @@
   </section>
 </main>
 <script>
+  // No DOM access in this block; tested by tests/dashboard_helpers.test.mjs.
+  // <pure-helpers>
+  const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus'];
+  const STRESS_FOLDER_RE = /^(real|fake)_[a-z0-9][a-z0-9_.-]*$/;
+  const SCORED_OR_BUSY = ['complete', 'complete_with_errors', 'queued', 'running'];
+
+  // Group picked files by their immediate parent folder; keep audio only.
+  function groupFolderFiles(files) {
+    const byFolder = new Map();
+    for (const file of files) {
+      const parts = (file.webkitRelativePath || file.name).split('/');
+      if (parts.length < 2) continue;
+      const lower = file.name.toLowerCase();
+      if (!AUDIO_EXTENSIONS.some(ext => lower.endsWith(ext))) continue;
+      const folder = parts[parts.length - 2];
+      if (!byFolder.has(folder)) byFolder.set(folder, []);
+      byFolder.get(folder).push(file);
+    }
+    return [...byFolder.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([folder, list]) => {
+      const ok = STRESS_FOLDER_RE.test(folder) && folder.length <= 80;
+      return {
+        folder, files: list,
+        label: ok ? (folder.startsWith('fake_') ? 1 : 0) : null,
+        reason: ok ? null : 'name must start with real_ or fake_ and use only a-z 0-9 _ . - (max 80)',
+      };
+    });
+  }
+
+  // What to do with one folder, given every existing batch.
+  function planFolder(folder, batches) {
+    const same = batches.filter(batch => batch.source === folder);
+    const done = same.find(batch => SCORED_OR_BUSY.includes(batch.status));
+    if (done) return { action: 'skip', batch_id: done.batch_id };
+    const open = same.find(batch => batch.status === 'uploading');
+    if (open) return { action: 'reuse', batch_id: open.batch_id };
+    return { action: 'create' };
+  }
+
+  function cellClass(cell) {
+    if (!cell || cell.rate == null || !cell.n) return 'empty';
+    return cell.weak ? 'weak' : 'ok';
+  }
+  // </pure-helpers>
+
   const $ = id => document.getElementById(id);
   const state = { batches: [], batchPage: 0, active: null, ping: null, datasets: [], curation: null };
   const BATCHES_PER_PAGE = 10;
@@ -312,13 +377,15 @@
     try {
       const data = await Promise.all([
         request('/admin/evaluations/api/metrics'),
-        request('/admin/evaluations/api/batches'),
+        request('/admin/evaluations/api/batches?limit=1000'),
         request('/ping'),
         request('/admin/evaluations/api/curation-summary'),
-        request('/admin/evaluations/api/datasets')
+        request('/admin/evaluations/api/datasets'),
+        request('/admin/evaluations/api/weak-spots')
       ]);
       const metrics = data[0].metrics; state.batches = data[1].batches; state.ping = data[2];
       state.curation = data[3].summary; state.datasets = data[4].datasets;
+      renderWeakSpots(data[5]);
       const total = metrics.reduce((sum, item) => sum + item.n, 0);
       const mistakes = metrics.reduce((sum, item) => sum + item.incorrect, 0);
       $('total-batches').textContent = metrics.length;
@@ -349,6 +416,118 @@
       if (showMessage) message('Dashboard updated. Open a batch to inspect every file and hard case.');
     } catch (error) { message('Could not load dashboard: ' + error.message); }
   }
+
+  function renderWeakSpots(spots) {
+    const channels = spots.channels || [], rows = spots.rows || [];
+    $('spots-head').innerHTML = '<tr><th>Set</th>' + channels.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr>';
+    if (!rows.length) {
+      $('spots-body').innerHTML = '<tr><td class="muted" colspan="' + (channels.length + 1) + '">No scored batches yet. Upload a stress-set folder above.</td></tr>';
+      return;
+    }
+    $('spots-body').innerHTML = rows.map(row => {
+      const clean = row.cells.clean;
+      const head = '<td><b>' + esc(row.set) + '</b> · ' + (row.label ? 'fake <span class="tiny muted">catch</span>' : 'real <span class="tiny muted">false positives</span>') + '</td>';
+      return '<tr>' + head + channels.map(channel => {
+        const cell = row.cells[channel], klass = cellClass(cell);
+        if (!cell) return '<td class="cell empty">·</td>';
+        if (klass === 'empty') return '<td class="cell empty" data-open="' + esc(cell.batch_id) + '" title="' + esc(cell.source) + '">—<span>' + cell.errors + ' errors</span></td>';
+        const pct = (cell.rate * 100).toFixed(0) + '%';
+        const delta = channel !== 'clean' && clean && clean.rate != null ? Math.round((cell.rate - clean.rate) * 100) : null;
+        const note = 'n=' + cell.n + (delta == null || delta === 0 ? '' : ' · ' + (delta > 0 ? '+' : '') + delta);
+        return '<td class="cell ' + klass + '" data-open="' + esc(cell.batch_id) + '" title="' + esc(cell.source) + (cell.errors ? ' · ' + cell.errors + ' errors' : '') + '"><b>' + pct + '</b><span>' + note + '</span></td>';
+      }).join('') + '</tr>';
+    }).join('');
+  }
+
+  // ── Stress-set folder upload ──
+  const folderState = { groups: [] };
+
+  function renderFolderRows() {
+    const groups = folderState.groups;
+    $('folder-rows').innerHTML = groups.length ? groups.map((g, i) =>
+      '<tr><td><input type="checkbox" data-folder-index="' + i + '"' + (g.label == null ? ' disabled' : (g.checked ? ' checked' : '')) + '></td>' +
+      '<td><span class="pill">' + esc(g.folder) + '</span></td><td>' + (g.label == null ? '—' : (g.label ? 'Fake' : 'Real')) + '</td>' +
+      '<td>' + g.files.length + '</td><td class="tiny ' + (g.label == null ? 'warn' : '') + '">' + esc(g.status || g.reason || '') + '</td></tr>'
+    ).join('') : '<tr><td colspan="5" class="muted">No audio files found in that folder.</td></tr>';
+    const usable = groups.filter(g => g.label != null);
+    const ticked = usable.filter(g => g.checked);
+    $('folder-summary').textContent = groups.length ? usable.length + ' uploadable folder(s), ' + ticked.length + ' ticked, ' +
+      ticked.reduce((n, g) => n + g.files.length, 0) + ' file(s)' + (groups.length > usable.length ? ' · ' + (groups.length - usable.length) + ' folder(s) without a real_/fake_ prefix cannot be uploaded' : '') : '';
+    $('folder-upload').disabled = !ticked.length;
+  }
+
+  $('folder-input').addEventListener('change', event => {
+    folderState.groups = groupFolderFiles(Array.from(event.target.files)).map(g => ({...g, checked: g.label != null, status: ''}));
+    $('folder-all').checked = true;
+    $('folder-status').textContent = '';
+    renderFolderRows();
+  });
+  $('folder-all').addEventListener('change', event => {
+    folderState.groups.forEach(g => { if (g.label != null) g.checked = event.target.checked; });
+    renderFolderRows();
+  });
+  $('folder-rows').addEventListener('change', event => {
+    const box = event.target.closest('[data-folder-index]');
+    if (box) { folderState.groups[Number(box.dataset.folderIndex)].checked = box.checked; renderFolderRows(); }
+  });
+
+  async function uploadFolders() {
+    const todo = folderState.groups.filter(g => g.label != null && g.checked);
+    if (!todo.length) return;
+    $('folder-upload').disabled = true;
+    const status = text => { $('folder-status').textContent = text; };
+    const totalFiles = todo.reduce((n, g) => n + g.files.length, 0);
+    const counts = {queued: 0, skipped: 0, failed: 0, files: 0, duplicates: 0};
+    let sent = 0;
+    try {
+      const batches = (await request('/admin/evaluations/api/batches?limit=1000')).batches;
+      const day = new Date().toISOString().slice(0, 10);
+      for (let i = 0; i < todo.length; i += 1) {
+        const g = todo[i];
+        const where = 'Folder ' + (i + 1) + '/' + todo.length + ' (' + g.folder + ')';
+        try {
+          const plan = planFolder(g.folder, batches);
+          if (plan.action === 'skip') {
+            g.status = 'skipped: already scored or queued'; counts.skipped += 1; sent += g.files.length;
+            renderFolderRows(); continue;
+          }
+          let batchId = plan.batch_id;
+          if (plan.action === 'create') {
+            const form = new FormData();
+            form.set('name', 'Stress ' + day + ' · ' + g.folder); form.set('source', g.folder);
+            form.set('label', String(g.label)); form.set('notes', 'Uploaded from stress-set folder (scripts/make_stress_set.py).');
+            const batch = await request('/admin/evaluations/api/batches', {method:'POST', body:form});
+            batchId = batch.batch_id;
+            batches.push({batch_id: batchId, source: g.folder, status: 'uploading'});
+          }
+          const groups = uploadGroups(g.files);
+          let stored = 0, rejected = 0;
+          for (const group of groups) {
+            status(where + ': uploading · ' + sent + '/' + totalFiles + ' files sent overall');
+            const upload = new FormData(); group.forEach(file => upload.append('files', file));
+            const response = await request('/admin/evaluations/api/batches/' + batchId + '/files', {method:'POST', body:upload});
+            stored += response.uploaded.length; counts.duplicates += response.duplicates.length;
+            rejected += response.errors.length; sent += group.length;
+          }
+          counts.files += stored;
+          await request('/admin/evaluations/api/batches/' + batchId + '/run', {method:'POST'});
+          g.status = 'queued: ' + stored + ' new file(s)' + (rejected ? ', ' + rejected + ' rejected' : '');
+          counts.queued += 1;
+        } catch (error) {
+          g.status = 'failed: ' + error.message; counts.failed += 1;
+        }
+        renderFolderRows();
+      }
+      status('Done: ' + counts.queued + ' folder(s) queued (' + counts.files + ' new files), ' + counts.skipped + ' skipped, ' +
+        counts.failed + ' failed' + (counts.duplicates ? ', ' + counts.duplicates + ' duplicate file(s) ignored' : '') +
+        '. Failed folders can be uploaded again; the grid fills in as the worker scores clips.');
+    } catch (error) {
+      status('Folder upload stopped: ' + error.message + '. Upload again to resume.');
+    }
+    renderFolderRows();
+    await refreshAll(false);
+  }
+  $('folder-upload').addEventListener('click', uploadFolders);
 
   $('load-dashboard').addEventListener('click', () => refreshAll());
   $('batch-prev').addEventListener('click', () => { if (state.batchPage > 0) { state.batchPage -= 1; renderRecentBatches(); } });

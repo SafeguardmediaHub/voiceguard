@@ -7,7 +7,7 @@ Two halves:
 
 1. **Collect by hand** what cannot be simulated (this checklist).
 2. **Generate channel versions** of everything you collect with
-   `scripts/make_stress_set.py` (WhatsApp, Telegram, four phone codecs, social-media
+   `scripts/make_stress_set.py` (an unchanged `clean` copy as baseline, WhatsApp, Telegram, four phone codecs, social-media
    re-encode, low MP3, street noise, crowd babble, simulated speaker re-recording,
    splices). Spec: `docs/superpowers/specs/2026-11-27-channel-stress-test-design.md`.
 
@@ -73,11 +73,15 @@ records how every file was made.
 
 ## 4. Test on the dashboard
 
-- Upload **each folder in `stress_set/` as one batch**: source = folder name, label =
-  `real` / `fake` from the prefix. Upload the clean originals too (their own folders)
-  so you can compare clean vs channel.
-- Read the per-source rates: a source whose fake catch rate is far below its clean
-  original's, or whose real false-positive rate jumps, is a weak spot.
+- **Upload a stress-set folder** card: pick `stress_set/`, untick anything you don't
+  want, click *Upload ticked folders*. Each subfolder becomes one batch (source = folder
+  name, label from the `real_` / `fake_` prefix). Already-scored folders are skipped and
+  an interrupted upload resumes, so just run it again. Try a few folders first to see how
+  long the worker takes.
+- The `__clean` folders are the same clips with no channel effect: the baseline.
+- **Weak spots by channel** grid: one row per set and label, one column per channel.
+  Red = at least 10 points worse than that set's clean clips (catch rate for fakes,
+  false-positive rate for reals). Click a cell to review its clips.
 
 ## 5. Feed weak spots into retraining
 

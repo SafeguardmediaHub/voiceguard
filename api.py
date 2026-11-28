@@ -465,6 +465,12 @@ def evaluation_metrics(limit: int = 100, client: dict = Depends(require_evaluati
     return _json_safe({"metrics": evaluations.metrics(limit)})
 
 
+@app.get("/admin/evaluations/api/weak-spots")
+def evaluation_weak_spots(client: dict = Depends(require_evaluation_admin)):
+    """Set x channel catch / false-positive grid for stress-set batches."""
+    return _json_safe(evaluations.weak_spots())
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=7860)

@@ -230,6 +230,23 @@ def test_music_only_with_dir(tmp_path):
 
 
 @needs_ffmpeg
+def test_clean_variant_is_unchanged_audio(tmp_path):
+    real, fake = _inputs(tmp_path, n=2)
+    out = str(tmp_path / "out")
+    S.run(real, fake, out, ["clean"], 5, 42, None)
+    assert "clean" in S.DEFAULT_VARIANTS
+    for src_dir, folder in ((real[0], "real_podcast__clean"), (fake[0], "fake_xtts_v2__clean")):
+        files = sorted(os.listdir(os.path.join(out, folder)))
+        assert len(files) == 2 and all(f.endswith(".wav") for f in files)
+        for f in files:
+            orig = S.read_audio(os.path.join(src_dir, f.split("__")[0] + ".wav"))
+            got = S.read_audio(os.path.join(out, folder, f))
+            assert abs(len(got) - len(orig)) <= 1
+            n = min(len(got), len(orig))
+            assert np.corrcoef(orig[:n], got[:n])[0, 1] > 0.99
+
+
+@needs_ffmpeg
 def test_cli_main(tmp_path):
     real, fake = _inputs(tmp_path, n=1)
     rc = S.main(["--real", *real, "--fake", *fake, "--out", str(tmp_path / "out"), "--variants", "whatsapp"])

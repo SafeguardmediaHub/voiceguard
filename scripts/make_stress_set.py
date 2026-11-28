@@ -226,6 +226,8 @@ _TO_WAV16 = (["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"], "wav")
 _WHATSAPP = (["-ar", "16000", "-ac", "1", "-c:a", "libopus", "-b:a", "20k", "-application", "voip"], "ogg")
 
 VARIANTS = {
+    # The same clips with no channel effect: the baseline column on the dashboard.
+    "clean":       {"kind": "clean", "ext": "wav", "labels": {0, 1}},
     "whatsapp":    {"kind": "codec", "ext": "ogg", "labels": {0, 1}, "steps": [_WHATSAPP]},
     "telegram":    {"kind": "codec", "ext": "ogg", "labels": {0, 1},
                     "steps": [(["-ar", "48000", "-ac", "1", "-c:a", "libopus", "-b:a", "32k"], "ogg")]},
@@ -303,6 +305,8 @@ def _butter_band(x, sr, lo=200.0, hi=7000.0):
 
 def _recipe(variant):
     spec = VARIANTS[variant]
+    if spec["kind"] == "clean":
+        return "unchanged (decoded to 16 kHz mono WAV)"
     if spec["kind"] == "codec":
         return " | ".join(" ".join(step[0]) for step in spec["steps"])
     if spec["kind"] == "noise":
@@ -334,7 +338,9 @@ def make_variant(clip: Clip, variant: str, out_root: str, ctx: dict):
             # Build in a temp dir and move into place only when complete, so an
             # interrupted run never leaves a truncated file that a re-run would skip.
             dst = os.path.join(tmp, fname)
-            if spec["kind"] == "codec":
+            if spec["kind"] == "clean":
+                write_wav(dst, read_audio(clip.path))
+            elif spec["kind"] == "codec":
                 _chain(clip.path, dst, spec["steps"], tmp)
             elif spec["kind"] == "noise":
                 x = read_audio(clip.path)

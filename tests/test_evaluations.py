@@ -1,0 +1,234 @@
+import io
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+@pytest.fixture
+def evaluation_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEGUARD_EVALUATION_DB", str(tmp_path / "evaluations.db"))
+    monkeypatch.setenv("VOICEGUARD_EVALUATION_DIR", str(tmp_path / "audio"))
+    import evaluations
+    evaluations._initialized.discard(str(tmp_path / "evaluations.db"))
+    return evaluations
+
+
+def test_batch_upload_dedup_and_metrics(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "September ElevenLabs", "elevenlabs_v3", 1, "known fake")
+    batch_id = batch["batch_id"]
+
+    first = e.add_upload(batch_id, "voice.mp3", io.BytesIO(b"same audio"), 1024)
+    assert first["status"] == "uploaded"
+    duplicate = e.add_upload(batch_id, "copy.mp3", io.BytesIO(b"same audio"), 1024)
+    assert duplicate["status"] == "duplicate"
+
+    queued = e.start_batch(batch_id)
+    assert queued["status"] == "queued"
+    sample = e.claim_next_sample()
+    assert sample["sample_id"] == first["sample_id"]
+    e.complete_sample(sample["sample_id"], {"verdict": "AUTO_FAKE", "score": 0.99})
+
+    done = e.get_batch(batch_id, include_samples=True)
+    assert done["status"] == "complete"
+    assert done["summary"]["done"] == 1
+    metric = e.metrics()[0]
+    assert metric["source"] == "elevenlabs_v3"
+    assert metric["catch_rate"] == 1.0
+    assert metric["small_sample"] is True
+
+
+def test_batch_details_identify_a_hard_case_and_preserve_model_evidence(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Missed fake review", "new_fake_source", 1)
+    uploaded = e.add_upload(batch["batch_id"], "missed.mp3", io.BytesIO(b"different audio"), 1024)
+    e.start_batch(batch["batch_id"])
+    sample = e.claim_next_sample()
+    assert sample["sample_id"] == uploaded["sample_id"]
+    e.complete_sample(sample["sample_id"], {
+        "verdict": "AUTO_REAL", "score": 0.08, "pct": 8.0,
+        "lcnn": 7.0, "aasist": 11.0, "w2v": 8.0, "rawnet": 6.0, "ensemble": 8.0,
+        "cascade": {"stage1_chunks": 0, "stage2_chunks": 1, "resolution_pct": 0.0},
+        "shap": {"aasist": -0.2, "wav2vec": -0.1, "rawnet": -0.3, "base": 0.0},
+        "adversarial": {"flag": "attack_suspected", "confidence": 0.62, "threshold": 0.5, "latency_ms": 18.4},
+    })
+
+    detail = e.get_batch(batch["batch_id"], include_samples=True)
+    reviewed = detail["samples"][0]
+    assert reviewed["outcome"]["kind"] == "false_negative"
+    assert reviewed["outcome"]["correct"] is False
+    assert reviewed["result"]["model_scores"]["lcnn"] == 7.0
+    assert reviewed["result"]["fusion_contributions"]["rawnet"] == -0.3
+    assert reviewed["result"]["adversarial_risk"]["confidence"] == 0.62
+    assert reviewed["guidance"]["kind"] == "category_gap"
+    assert "balanced confirmed examples" in reviewed["guidance"]["next_step"]
+    assert "stored_path" not in reviewed
+    assert e.metrics()[0]["incorrect"] == 1
+
+
+def test_hard_case_guidance_distinguishes_stage_one_and_fusion_disagreement(evaluation_store):
+    e = evaluation_store
+    stage_one = e.hard_case_guidance(1, "done", {
+        "verdict": "AUTO_REAL", "cascade": {"stage2_chunks": 0},
+    })
+    assert stage_one["kind"] == "stage1"
+    assert "LCNN" in stage_one["next_step"]
+
+    disagreement = e.hard_case_guidance(1, "done", {
+        "verdict": "AUTO_REAL", "cascade": {"stage2_chunks": 1},
+        "aasist": 76.0, "w2v": 19.0, "rawnet": 24.0,
+    })
+    assert disagreement["kind"] == "fusion_disagreement"
+    assert "AASIST" in disagreement["summary"]
+    assert "fusion calibration" in disagreement["next_step"]
+
+
+def test_source_cannot_mix_ground_truth_labels(evaluation_store):
+    e = evaluation_store
+    e.create_batch("k_admin", "Known fake", "shared_source", 1)
+    with pytest.raises(ValueError, match="mixing real and fake"):
+        e.create_batch("k_admin", "Incorrect real", "shared_source", 0)
+
+
+def test_upload_rejects_unsupported_or_oversize_files(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Phone recordings", "phone_recordings", 0)
+    with pytest.raises(ValueError, match="unsupported audio"):
+        e.add_upload(batch["batch_id"], "notes.txt", io.BytesIO(b"x"), 100)
+    with pytest.raises(ValueError, match="file too large"):
+        e.add_upload(batch["batch_id"], "large.wav", io.BytesIO(b"x" * 11), 10)
+
+
+def test_human_curation_creates_an_immutable_training_dataset_revision(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Reviewed clips", "reviewed_fake", 1)
+    uploaded = [
+        e.add_upload(batch["batch_id"], "train.mp3", io.BytesIO(b"train"), 1024),
+        e.add_upload(batch["batch_id"], "validation.mp3", io.BytesIO(b"validation"), 1024),
+        e.add_upload(batch["batch_id"], "holdout.mp3", io.BytesIO(b"holdout"), 1024),
+    ]
+    e.start_batch(batch["batch_id"])
+    for _ in uploaded:
+        sample = e.claim_next_sample()
+        e.complete_sample(sample["sample_id"], {"verdict": "AUTO_FAKE", "score": 0.99})
+
+    e.update_curation(uploaded[0]["sample_id"], "approved_for_training", "train", "licence checked")
+    e.update_curation(uploaded[1]["sample_id"], "approved_for_training", "validation", "separate speaker")
+    e.update_curation(uploaded[2]["sample_id"], "holdout_only", "train", "future certification")
+    summary = e.curation_summary()
+    assert summary["approved_for_training"] == 2
+    assert summary["train"] == 1
+    assert summary["validation"] == 1
+    assert summary["holdout"] == 1
+
+    revision = e.create_dataset_revision("k_admin", "curated_2026_09_r1", "first reviewed set")
+    assert revision["summary"] == {"total": 3, "train": 1, "validation": 1, "holdout": 1, "real": 0, "fake": 3}
+    _, members = e.dataset_archive_entries(revision["revision_id"])
+    assert {member["dataset_split"] for member in members} == {"train", "validation", "holdout"}
+
+    # Later reviewer changes do not rewrite a sealed historical export.
+    e.update_curation(uploaded[0]["sample_id"], "rejected", note="withdrawn")
+    saved = e.get_dataset_revision(revision["revision_id"], include_samples=True)
+    assert len(saved["samples"]) == 3
+    assert {sample["sample_id"] for sample in saved["samples"]} == {item["sample_id"] for item in uploaded}
+
+
+def _scored_batch(e, source, label, flagged, total=10):
+    """A completed batch where `flagged` of `total` clips were flagged as fake."""
+    batch = e.create_batch("k_admin", "Stress " + source, source, label)
+    for i in range(total):
+        e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(f"{source}|{i}|{batch['batch_id']}".encode()), 1024)
+    e.start_batch(batch["batch_id"])
+    for i in range(total):
+        sample = e.claim_next_sample()
+        verdict = "AUTO_FAKE" if i < flagged else "AUTO_REAL"
+        e.complete_sample(sample["sample_id"], {"verdict": verdict, "score": 0.99 if i < flagged else 0.01})
+    return batch["batch_id"]
+
+
+def _cell(spots, set_, label, channel):
+    row = next(r for r in spots["rows"] if r["set"] == set_ and r["label"] == label)
+    return row["cells"].get(channel)
+
+
+def test_parse_source(evaluation_store):
+    e = evaluation_store
+    assert e.parse_source("fake_hausa__phone_gsm") == ("hausa", "phone_gsm")
+    assert e.parse_source("real_podcast__clean") == ("podcast", "clean")
+    assert e.parse_source("elevenlabs_v3") == ("elevenlabs_v3", "clean")
+
+
+def test_weak_spots_empty(evaluation_store):
+    assert evaluation_store.weak_spots() == {"channels": [], "rows": []}
+
+
+def test_weak_spots_marks_drop_vs_clean(evaluation_store):
+    e = evaluation_store
+    _scored_batch(e, "fake_hausa__clean", 1, 10)
+    _scored_batch(e, "fake_hausa__phone_gsm", 1, 9)
+    _scored_batch(e, "fake_hausa__mp3_low", 1, 10)
+    _scored_batch(e, "fake_hausa__whatsapp", 1, 8)
+    _scored_batch(e, "real_hausa__clean", 0, 0)
+    _scored_batch(e, "real_hausa__telegram", 0, 2)
+    _scored_batch(e, "real_hausa__replay", 0, 1)
+    spots = e.weak_spots()
+    assert _cell(spots, "hausa", 1, "phone_gsm")["weak"] is True       # exactly -10 pp
+    assert _cell(spots, "hausa", 1, "mp3_low")["weak"] is False
+    assert _cell(spots, "hausa", 1, "whatsapp")["weak"] is True        # -20 pp
+    assert _cell(spots, "hausa", 1, "whatsapp")["rate"] == 0.8
+    assert _cell(spots, "hausa", 0, "telegram")["weak"] is True        # +20 pp false positives
+    assert _cell(spots, "hausa", 0, "replay")["weak"] is True          # exactly +10 pp
+    assert _cell(spots, "hausa", 1, "clean")["weak"] is False
+
+
+def test_weak_spots_fallback_without_clean(evaluation_store):
+    e = evaluation_store
+    _scored_batch(e, "fake_english__whatsapp", 1, 6)
+    _scored_batch(e, "fake_english__telegram", 1, 8)
+    _scored_batch(e, "real_podcast__whatsapp", 0, 2)
+    spots = e.weak_spots()
+    assert _cell(spots, "english", 1, "whatsapp")["weak"] is True      # < 70 % catch
+    assert _cell(spots, "english", 1, "telegram")["weak"] is False
+    assert _cell(spots, "podcast", 0, "whatsapp")["weak"] is True      # > 10 % false positives
+
+
+def test_weak_spots_latest_batch_per_source_and_order(evaluation_store):
+    e = evaluation_store
+    _scored_batch(e, "real_hausa__whatsapp", 0, 5)
+    latest = _scored_batch(e, "real_hausa__whatsapp", 0, 0)
+    _scored_batch(e, "fake_hausa__whatsapp", 1, 10)
+    _scored_batch(e, "fake_hausa__clean", 1, 10)
+    _scored_batch(e, "fake_arabic__mp3_low", 1, 10)
+    spots = e.weak_spots()
+    assert spots["channels"] == ["clean", "mp3_low", "whatsapp"]
+    assert [(r["set"], r["label"]) for r in spots["rows"]] == [("arabic", 1), ("hausa", 1), ("hausa", 0)]
+    cell = _cell(spots, "hausa", 0, "whatsapp")
+    assert cell["batch_id"] == latest and cell["rate"] == 0.0 and cell["n"] == 10
+
+
+def test_weak_spots_all_errors_is_never_weak(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Broken", "fake_igbo__whatsapp", 1)
+    e.add_upload(batch["batch_id"], "a.wav", io.BytesIO(b"broken igbo"), 1024)
+    e.start_batch(batch["batch_id"])
+    sample = e.claim_next_sample()
+    e.fail_sample(sample["sample_id"], "decode failed")
+    cell = _cell(e.weak_spots(), "igbo", 1, "whatsapp")
+    assert cell["n"] == 0 and cell["errors"] == 1 and cell["rate"] is None and cell["weak"] is False
+
+
+def test_curation_rejects_unscored_clips_and_bad_training_split(evaluation_store):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Awaiting scoring", "awaiting_scoring", 0)
+    uploaded = e.add_upload(batch["batch_id"], "pending.mp3", io.BytesIO(b"pending"), 1024)
+    with pytest.raises(ValueError, match="successfully scored"):
+        e.update_curation(uploaded["sample_id"], "approved_for_training", "train")
+
+    e.start_batch(batch["batch_id"])
+    sample = e.claim_next_sample()
+    e.complete_sample(sample["sample_id"], {"verdict": "AUTO_REAL", "score": 0.01})
+    with pytest.raises(ValueError, match="train or validation"):
+        e.update_curation(sample["sample_id"], "approved_for_training", "holdout")

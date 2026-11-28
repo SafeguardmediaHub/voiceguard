@@ -40,6 +40,13 @@ def other_key(auth_key):
 
 
 @pytest.fixture(scope="module")
+def admin_key(auth_key):
+    import auth
+    _, key = auth.create_key("evaluation-admin", scopes=["admin"])
+    return key
+
+
+@pytest.fixture(scope="module")
 def client(auth_key):
     import api
     with TestClient(api.app) as c:
@@ -115,6 +122,46 @@ def test_detect_async_e2e(client, auth_key):
 def test_drift_requires_key(client, auth_key):
     assert client.get("/drift").status_code == 401
     assert client.get("/drift", headers=_hdr(auth_key)).status_code == 200
+
+
+def test_evaluation_dashboard_requires_admin_scope(client, auth_key, admin_key):
+    assert client.get("/admin/evaluations").status_code == 200  # UI shell contains no data
+    assert client.get("/admin/evaluations/api/batches", headers=_hdr(auth_key)).status_code == 403
+    assert client.get("/admin/evaluations/api/batches", headers=_hdr(admin_key)).status_code == 200
+
+
+def test_weak_spots_requires_admin(client, auth_key, admin_key):
+    assert client.get("/admin/evaluations/api/weak-spots", headers=_hdr(auth_key)).status_code == 403
+    r = client.get("/admin/evaluations/api/weak-spots", headers=_hdr(admin_key))
+    assert r.status_code == 200 and set(r.json()) == {"channels", "rows"}
+
+
+def test_evaluation_batch_upload_and_queue(client, admin_key):
+    r = client.post("/admin/evaluations/api/batches", headers=_hdr(admin_key), data={
+        "name": "CI evaluation batch", "source": "ci_fake", "label": "1", "notes": "test only",
+    })
+    assert r.status_code == 201
+    batch_id = r.json()["batch_id"]
+    r = client.post(f"/admin/evaluations/api/batches/{batch_id}/files", headers=_hdr(admin_key),
+                    files=[("files", ("sample.mp3", b"not a real mp3", "audio/mpeg"))])
+    assert r.status_code == 200 and len(r.json()["uploaded"]) == 1
+    r = client.post(f"/admin/evaluations/api/batches/{batch_id}/run", headers=_hdr(admin_key))
+    assert r.status_code == 202 and r.json()["status"] == "queued"
+
+    # The protected dashboard APIs expose a review manifest and the original
+    # evidence file without leaking the volume's stored_path in JSON.
+    import evaluations
+    claimed = evaluations.claim_next_sample()
+    evaluations.complete_sample(claimed["sample_id"], {"verdict": "AUTO_REAL", "score": 0.1,
+                                                         "lcnn": 8.0, "ensemble": 10.0})
+    detail = client.get(f"/admin/evaluations/api/batches/{batch_id}", headers=_hdr(admin_key))
+    sample = detail.json()["samples"][0]
+    assert detail.status_code == 200 and sample["outcome"]["kind"] == "false_negative"
+    assert "stored_path" not in sample
+    export = client.get(f"/admin/evaluations/api/batches/{batch_id}/hard-cases.csv", headers=_hdr(admin_key))
+    assert export.status_code == 200 and "false_negative" in export.text
+    audio = client.get(f"/admin/evaluations/api/samples/{sample['sample_id']}/audio", headers=_hdr(admin_key))
+    assert audio.status_code == 200 and audio.content == b"not a real mp3"
 
 
 def test_detect_missing_file_400(client, auth_key):
