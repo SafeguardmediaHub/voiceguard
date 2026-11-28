@@ -95,6 +95,7 @@ def test_load_wav_raises_on_undecodable(tmp_path):
         vs.load_wav(str(p))
 
 
+@pytest.mark.skipif(__import__("shutil").which(vs.FFMPEG) is None, reason="ffmpeg not installed (fast CI tier)")
 def test_load_wav_decodes_16k_mono(tmp_path):
     from scipy.io import wavfile
     p = str(tmp_path / "s.wav")

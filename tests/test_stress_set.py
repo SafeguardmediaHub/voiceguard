@@ -158,7 +158,11 @@ def _hf_ratio(x, sr=SR, cut=4200):
 @needs_ffmpeg
 def test_codec_variants_decode_and_sound_like_channel(tmp_path):
     real, fake = _inputs(tmp_path, n=1)
-    codecs = [v for v, spec in S.VARIANTS.items() if spec["kind"] == "codec"]
+    # Distro ffmpeg builds (e.g. Ubuntu's, used in CI) can lack some encoders such as
+    # libvo_amrwbenc; the generator skips those variants, so only check the rest.
+    have = S.available_encoders()
+    codecs = [v for v, spec in S.VARIANTS.items() if spec["kind"] == "codec" and S._encoders_of(spec) <= have]
+    assert codecs, "no codec variant can run with this ffmpeg"
     summary = S.run(real, fake, str(tmp_path / "out"), codecs, 5, 42, None)
     for v in codecs:
         src = S.source_name(0, "podcast", v)
