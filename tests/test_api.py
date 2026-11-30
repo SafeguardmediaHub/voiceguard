@@ -124,6 +124,21 @@ def test_drift_requires_key(client, auth_key):
     assert client.get("/drift", headers=_hdr(auth_key)).status_code == 200
 
 
+@pytest.mark.parametrize("path", ["/admin%2Fevaluations", "/admin%2fevaluations",
+                                  "/admin%2Fevaluations%2Fapi%2Fbatches", "/admin%252Fevaluations"])
+def test_encoded_slash_paths_are_refused(client, path):
+    # A proxy (Cloudflare Access on /admin) sees '/admin%2Fevaluations' as a different
+    # path; the server must not decode it into '/admin/evaluations' and serve it.
+    r = client.get(path)
+    assert r.status_code == 404
+    assert "Evaluation Dashboard" not in r.text
+
+
+def test_normal_paths_still_served(client):
+    assert client.get("/ping").status_code == 200
+    assert client.get("/admin/evaluations").status_code == 200
+
+
 def test_evaluation_dashboard_requires_admin_scope(client, auth_key, admin_key):
     assert client.get("/admin/evaluations").status_code == 200  # UI shell contains no data
     assert client.get("/admin/evaluations/api/batches", headers=_hdr(auth_key)).status_code == 403

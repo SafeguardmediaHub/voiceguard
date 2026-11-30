@@ -40,6 +40,30 @@ _ALLOWED_ORIGINS = [o.strip() for o in
 app.add_middleware(CORSMiddleware, allow_origins=_ALLOWED_ORIGINS,
                    allow_methods=["*"], allow_headers=["*"])
 
+
+class _RefuseEncodedSeparators:
+    """404 any request whose raw path contains an encoded '/', '\\' or '%'.
+
+    A proxy that guards a path prefix (Cloudflare Access on /admin) sees
+    '/admin%2Fevaluations' as a different path, but the ASGI server decodes it to
+    '/admin/evaluations' and the route would answer — bypassing the proxy's login.
+    No VoiceGuard route needs these sequences, so refuse them outright."""
+    _BAD = (b"%2f", b"%5c", b"%25")
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            raw = (scope.get("raw_path") or scope.get("path", "").encode()).lower()
+            if any(b in raw.split(b"?", 1)[0] for b in self._BAD):
+                await JSONResponse(status_code=404, content={"detail": "Not Found"})(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_RefuseEncodedSeparators)
+
 security = HTTPBearer(auto_error=False)
 
 
