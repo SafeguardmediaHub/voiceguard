@@ -194,6 +194,7 @@ VG_BIND_IP=10.x.x.x            # the PRIVATE eth1 address from §3.1 — never 0
 VG_PORT=8443
 WORKERS=3
 VOICEGUARD_MAX_UPLOAD_MB=25    # per-file cap; Caddy allows 26MiB including multipart framing
+VOICEGUARD_MAX_AUDIO_SECONDS=900  # 15 minutes of decoded audio per job
 VOICEGUARD_ALLOWED_ORIGINS=    # empty = no browser origin allowed; correct for server-to-server
 ```
 
@@ -302,6 +303,9 @@ curl -H "Authorization: Bearer $KEY" https://voiceguard.internal:8443/jobs/<job_
 25 MiB file cap on its side too. The API copies each file in bounded reads and rejects it after
 25 MiB; both the API and Caddy cap the full multipart request at 26 MiB, leaving
 1 MiB for framing. The API limit also applies when a tunnel connects directly to it.
+The worker rejects audio longer than 15 minutes before model inference. Its FFmpeg
+output cap enforces this even if duration metadata is absent or inaccurate; the
+job ends with `status: "error"` rather than returning a verdict for a partial clip.
 
 ---
 

@@ -34,7 +34,7 @@ to torchaudio.transforms.MelSpectrogram(n_fft=512, hop=160, win=400, n_mels=80,
 f_min=20, f_max=8000, mel_scale='htk') + AmplitudeToDB(top_db=80). Verified to
 reproduce the validated cascade routing on held-out clips.
 """
-import os, json, time, hashlib, subprocess, math
+import os, json, time, hashlib, math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -45,6 +45,9 @@ import xgboost as xgb_lib
 from input_randomization import randomize_chunk
 import explain_signals
 import gradcam
+from audio_decode import (AudioDecodeError, AudioTooLong, convert_to_wav_limited,
+                          max_audio_seconds, probe_audio, reject_declared_overlong,
+                          validate_decoded_wav)
 
 BASE   = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(BASE, "models")
@@ -64,6 +67,7 @@ DEVICE = torch.device(os.environ.get("VOICEGUARD_DEVICE", "cpu"))
 # ffmpeg binary — 'ffmpeg' on PATH (Linux/Docker); a full path on Windows. Override with VOICEGUARD_FFMPEG.
 FFMPEG = os.environ.get("VOICEGUARD_FFMPEG",
                         "C:/ffmpeg-8.1.1-full_build/bin/ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+FFPROBE = os.environ.get("VOICEGUARD_FFPROBE", "ffprobe")
 
 # Mel config (must match the LCNN's training/teacher pipeline exactly)
 N_MELS, N_FFT, HOP_LENGTH, WIN_LENGTH = 80, 512, 160, 400
@@ -678,15 +682,8 @@ def cw_score(scores):
 
 def get_codec(path):
     try:
-        r = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_streams", path],
-            capture_output=True, text=True, timeout=5)
-        data   = json.loads(r.stdout)
-        stream = next((s for s in data.get("streams", [])
-                       if s.get("codec_type") == "audio"), {})
-        return stream.get("codec_name", "unknown").lower()
-    except Exception:
+        return probe_audio(path, FFPROBE)["codec"]
+    except AudioDecodeError:
         return "unknown"
 
 
@@ -836,7 +833,10 @@ def detect(file_path, audit=True):
     the startup smoke-check — pass audit=False so they don't pollute the
     chain-of-custody log or interleave appends across concurrent boots."""
     t0 = time.time()
-    codec = get_codec(file_path)
+    max_seconds = max_audio_seconds()
+    audio_info = probe_audio(file_path, FFPROBE)
+    reject_declared_overlong(audio_info, max_seconds)
+    codec = audio_info["codec"]
 
     # Metadata forensics (Phase 4)
     if METADATA_AVAILABLE:
@@ -865,12 +865,8 @@ def detect(file_path, audit=True):
     # ── Load + decode audio (ffmpeg → 16k mono → float; NO peak normalization) ──
     wav_path = file_path + "_converted.wav"
     try:
-        result = subprocess.run(
-            [FFMPEG, "-y", "-i", file_path,
-             "-ar", "16000", "-ac", "1", "-acodec", "pcm_s16le", "-f", "wav", wav_path],
-            capture_output=True, timeout=30)
-        if result.returncode != 0:
-            raise RuntimeError("ffmpeg error: " + result.stderr.decode()[-200:])
+        convert_to_wav_limited(file_path, wav_path, FFMPEG, max_seconds, sample_rate=SR)
+        validate_decoded_wav(wav_path, max_seconds, sample_rate=SR)
         from scipy.io import wavfile as scipy_wav
         rate, data = scipy_wav.read(wav_path)
         if data.ndim > 1:
@@ -882,6 +878,8 @@ def detect(file_path, audit=True):
         else:
             data = data.astype(np.float32)
         wav = torch.tensor(data, dtype=torch.float32).unsqueeze(0)
+    except AudioTooLong:
+        raise
     except Exception as e:
         raise RuntimeError(f"Audio loading failed ({os.path.basename(file_path)}): {e}")
     finally:

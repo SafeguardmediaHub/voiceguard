@@ -830,6 +830,7 @@ VG_BIND_IP=10.114.0.3
 VG_PORT=8443
 WORKERS=3
 VOICEGUARD_MAX_UPLOAD_MB=25
+VOICEGUARD_MAX_AUDIO_SECONDS=900
 VOICEGUARD_ALLOWED_ORIGINS=
 ```
 
@@ -842,6 +843,7 @@ Line by line:
 | `VG_PORT` | `8443` | Must match the firewall rule from [11.2](#112--panel--inbound-rules) |
 | `WORKERS` | `3` | 3 gunicorn workers on 4 vCPU leaves headroom for the worker container |
 | `VOICEGUARD_MAX_UPLOAD_MB` | `25` | Per-file cap; Caddy caps the multipart request at `26MiB` to allow framing |
+| `VOICEGUARD_MAX_AUDIO_SECONDS` | `900` | Rejects decoded audio longer than 15 minutes before model inference |
 | `VOICEGUARD_ALLOWED_ORIGINS` | *(empty)* | Empty means no browser origin is allowed — correct for server-to-server |
 
 Save in nano with **Ctrl+O**, **Enter**, then **Ctrl+X**.

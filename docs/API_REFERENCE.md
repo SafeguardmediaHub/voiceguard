@@ -44,6 +44,8 @@ Health + capability check. Open.
 
 ### `POST /detect`  🔒
 Submit an audio file for analysis. `multipart/form-data`, field name **`file`**.
+Supported audio containers are WAV, MP3, FLAC, Ogg/Opus and M4A/MP4. Playlists
+and other containers are rejected before decoding.
 - **202 Accepted:**
   ```json
   { "job_id": "j_ab12…", "status": "queued", "status_url": "/jobs/j_ab12…" }
@@ -59,6 +61,8 @@ curl -X POST http://localhost:7860/detect \
 Poll a job. **Owner-only** — a key that didn't submit the job gets **404** (no existence leak).
 - `status: "queued" | "running" | "done" | "error"`.
 - On `done`, includes the full detection **`result`** (schema below). On `error`, includes `error`.
+- Audio longer than `VOICEGUARD_MAX_AUDIO_SECONDS` (default 900, or 15 minutes) ends as
+  `status: "error"`; no verdict is returned for a truncated clip.
 ```json
 { "job_id": "j_ab12…", "status": "done", "created_at": "…", "finished_at": "…",
   "status_url": "/jobs/j_ab12…", "result": { … } }
