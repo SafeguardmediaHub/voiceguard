@@ -14,7 +14,7 @@ TLS: the service uses Caddy's internal CA. Either install its root on this host
 import os
 import time
 
-MAX_UPLOAD_MB = 25          # must match VOICEGUARD_MAX_UPLOAD_MB and deploy/Caddyfile
+MAX_UPLOAD_MB = 25          # per-file MiB cap; Caddy permits 26MiB for multipart framing
 TERMINAL = ("done", "error")
 
 
@@ -39,12 +39,12 @@ class VoiceGuardClient:
 
     def submit(self, path, max_retries=3):
         """Upload one audio file. Returns the job_id. Honours 429 Retry-After."""
-        size_mb = os.path.getsize(path) / (1024 * 1024)
-        if size_mb > MAX_UPLOAD_MB:
+        size_mib = os.path.getsize(path) / (1024 * 1024)
+        if size_mib > MAX_UPLOAD_MB:
             # Fail here rather than burning an upload the server will 413 anyway.
             # Well over the cap the proxy resets the connection mid-body instead of
             # returning a clean 413, so this pre-check is what keeps the failure legible.
-            raise VoiceGuardError(f"{path} is {size_mb:.1f} MB, over the {MAX_UPLOAD_MB} MB limit")
+            raise VoiceGuardError(f"{path} is {size_mib:.1f} MiB, over the {MAX_UPLOAD_MB} MiB limit")
 
         for attempt in range(max_retries):
             with open(path, "rb") as fh:

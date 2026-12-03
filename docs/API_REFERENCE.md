@@ -38,7 +38,7 @@ Serves the browser demo UI. Open.
 Health + capability check. Open.
 ```json
 { "status": "ready", "version": "V9", "cascade": true,
-  "active_version": "v9h", "active_sha": "…",
+  "active_version": "v9i", "active_sha": "…",
   "modules": { "watermark": true, "metadata": true, "c2pa": true, "mic_signature": true } }
 ```
 
@@ -48,7 +48,7 @@ Submit an audio file for analysis. `multipart/form-data`, field name **`file`**.
   ```json
   { "job_id": "j_ab12…", "status": "queued", "status_url": "/jobs/j_ab12…" }
   ```
-- **Errors:** `400` no file · `413` file too large (`VOICEGUARD_MAX_UPLOAD_MB`, default 25) ·
+- **Errors:** `400` no file or empty file · `413` file over 25 MiB (configurable) or multipart body over 26 MiB ·
   `429` rate limited · `401` unauthorized.
 ```bash
 curl -X POST http://localhost:7860/detect \
@@ -76,7 +76,7 @@ history, alert_state, retrain }`. The `retrain` field is the continual-learning 
 
 | Field | Type | Meaning |
 |---|---|---|
-| `verdict` | str | `AUTO_REAL` / `REVIEW` / `LIKELY_FAKE` / `AUTO_FAKE` |
+| `verdict` | str | `AUTO_REAL` / `LIKELY_REAL` / `REVIEW` / `LIKELY_FAKE` / `AUTO_FAKE` (`LIKELY_REAL` only when the bundle's `thresholds.json` defines `likely_real`, as v9i does) |
 | `score` | float | calibrated p(synthetic), 0–1 |
 | `confidence` | float | 0–1, decisiveness × cross-chunk agreement |
 | `pct`, `duration`, `chunks`, `codec`, `silence_ratio` | — | summary fields |

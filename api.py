@@ -17,6 +17,7 @@ import auth
 import jobs
 import evaluations
 from request_protection import get_protection, hash_file_content
+from upload_limits import MIB, EmptyUpload, LimitUploadBody, UploadTooLarge, copy_upload_limited, file_limit_bytes
 
 DRIFT_OUTPUT_DIR = os.environ.get("DRIFT_OUTPUT_DIR", os.path.join(detector.BASE, "output"))
 JOBS_INPUT_DIR = os.environ.get("VOICEGUARD_JOBS_INPUT", os.path.join(detector.BASE, "jobs_input"))
@@ -39,6 +40,7 @@ _ALLOWED_ORIGINS = [o.strip() for o in
                     os.environ.get("VOICEGUARD_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=_ALLOWED_ORIGINS,
                    allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(LimitUploadBody)
 
 
 class _RefuseEncodedSeparators:
@@ -193,36 +195,38 @@ def detect_route(request: Request,
                  file: UploadFile | None = File(None)):
     if file is None:
         return JSONResponse(status_code=400, content={"error": "No file provided"})
-    max_mb = int(os.environ.get("VOICEGUARD_MAX_UPLOAD_MB", 25))
+    max_bytes = file_limit_bytes()
+    max_mb = max_bytes // MIB
     os.makedirs(JOBS_INPUT_DIR, exist_ok=True)
     ext = os.path.splitext(file.filename or "")[1] or ".wav"
     tmp = tempfile.NamedTemporaryFile(suffix=ext, dir=JOBS_INPUT_DIR, delete=False)
+    queued = False
     try:
-        tmp.write(file.file.read())          # sync read (we're in the threadpool)
-        tmp.close()
-    except Exception as e:
-        _safe_unlink(tmp.name)
-        return JSONResponse(status_code=400, content={"error": f"File handling failed: {e}"})
+        with tmp:
+            copy_upload_limited(file.file, tmp, max_bytes)
 
-    if os.path.getsize(tmp.name) > max_mb * 1024 * 1024:
-        _safe_unlink(tmp.name)
+        if detector.REQUEST_PROTECTION_ENABLED:
+            file_hash = hash_file_content(tmp.name)
+            allowed, retry_after, info = get_protection().check_request(client["key_id"], file_hash)
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "Rate limit exceeded",
+                             "retry_after_sec": round(retry_after, 1),
+                             "anomalies": info["anomalies"]},
+                    headers={"Retry-After": str(int(retry_after) + 1)})
+
+        # The saved file persists until the worker consumes it.
+        job_id = jobs.enqueue(client["client"], client["key_id"], tmp.name)
+        queued = True
+        return {"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}
+    except UploadTooLarge:
         return JSONResponse(status_code=413, content={"error": "File too large", "max_mb": max_mb})
-
-    if detector.REQUEST_PROTECTION_ENABLED:
-        file_hash = hash_file_content(tmp.name)
-        allowed, retry_after, info = get_protection().check_request(client["key_id"], file_hash)
-        if not allowed:
+    except EmptyUpload:
+        return JSONResponse(status_code=400, content={"error": "Empty audio file"})
+    finally:
+        if not queued:
             _safe_unlink(tmp.name)
-            return JSONResponse(
-                status_code=429,
-                content={"error": "Rate limit exceeded",
-                         "retry_after_sec": round(retry_after, 1),
-                         "anomalies": info["anomalies"]},
-                headers={"Retry-After": str(int(retry_after) + 1)})
-
-    # Enqueue for the worker; the saved file persists until the worker consumes it.
-    job_id = jobs.enqueue(client["client"], client["key_id"], tmp.name)
-    return {"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}
 
 
 @app.get("/jobs/{job_id}")

@@ -15,16 +15,12 @@
 voiceguard.internal:8443 {
 	tls internal
 
-	# First of three enforcement points for the upload cap (the others are
-	# VOICEGUARD_MAX_UPLOAD_MB in .env and the backend client). Rejecting here
+	# First enforcement point for the request-body cap. The API enforces the
+	# same cap even on routes that bypass Caddy (such as a direct tunnel). Rejecting here
 	# means an oversized body never touches the Python process.
-	#
-	# MiB, not MB: Caddy parses "25MB" as decimal (25,000,000 bytes) while
-	# api.py computes max_mb * 1024 * 1024 (26,214,400). With "25MB" a 24 MiB
-	# upload the API would accept was rejected by Caddy with a 413. "25MiB"
-	# makes both enforce exactly 26,214,400 bytes.
+	# One MiB above the 25 MiB file cap leaves room for multipart framing.
 	request_body {
-		max_size 25MiB
+		max_size 26MiB
 	}
 
 	reverse_proxy api:7860 {

@@ -99,7 +99,7 @@ def test_oversized_file_is_rejected_before_upload(tmp_path):
     s = FakeSession([])                          # no request must be made
     c = VoiceGuardClient("https://x", "k", session=s)
 
-    with pytest.raises(VoiceGuardError, match="25 MB"):
+    with pytest.raises(VoiceGuardError, match="25 MiB"):
         c.submit(str(big))
     assert s.calls == []
 

@@ -39,7 +39,7 @@ that is not in the image.
 They communicate only through the shared `/data` volume (SQLite job queue in WAL
 mode + uploaded files), which is why this is one droplet and not a cluster.
 
-The ~387 MB `v9h` model bundle is **baked into the image**. Production therefore
+The ~387 MB `v9i` model bundle is **baked into the image**. Production therefore
 holds no DigitalOcean Spaces credentials at all — Spaces is a build-time source
 of truth only.
 
@@ -140,7 +140,7 @@ copies an empty `model_store` and the container fails its startup check.
 ```bash
 # 1. Fill the build context with the active bundle from Spaces.
 python bundle_registry.py pull --active
-python bundle_registry.py active          # sanity: should print v9h
+python bundle_registry.py active          # sanity: should print v9i
 
 # 2. Build and tag with the git SHA (immutable) plus a moving :latest.
 SHA=$(git rev-parse --short HEAD)
@@ -193,7 +193,7 @@ VOICEGUARD_IMAGE=registry.digitalocean.com/your-registry/voiceguard:<SHA>
 VG_BIND_IP=10.x.x.x            # the PRIVATE eth1 address from §3.1 — never 0.0.0.0
 VG_PORT=8443
 WORKERS=3
-VOICEGUARD_MAX_UPLOAD_MB=25    # keep in sync with request_body max_size in deploy/Caddyfile
+VOICEGUARD_MAX_UPLOAD_MB=25    # per-file cap; Caddy allows 26MiB including multipart framing
 VOICEGUARD_ALLOWED_ORIGINS=    # empty = no browser origin allowed; correct for server-to-server
 ```
 
@@ -299,8 +299,9 @@ curl -H "Authorization: Bearer $KEY" https://voiceguard.internal:8443/jobs/<job_
 
 `scripts/voiceguard_client.py` is a reference client that already handles polling,
 `429` + `Retry-After`, and pre-flight size rejection. The backend must enforce the
-25 MB cap on its side too — it is enforced in three places (backend client, Caddy
-`request_body max_size 25MiB`, `VOICEGUARD_MAX_UPLOAD_MB`) and they must agree.
+25 MiB file cap on its side too. The API copies each file in bounded reads and rejects it after
+25 MiB; both the API and Caddy cap the full multipart request at 26 MiB, leaving
+1 MiB for framing. The API limit also applies when a tunnel connects directly to it.
 
 ---
 
@@ -432,8 +433,8 @@ corpus; verify provenance, consent, and labels before using any clip for trainin
 
 The page splits a large selection into sequential upload groups (at most 10 files
 or 20 MiB per request), so a 50–100 clip batch can be queued without exceeding
-Caddy's 25 MiB multipart request cap. Keep each individual dashboard file below
-24 MiB to leave room for multipart overhead. The single worker processes the
+Caddy's 26 MiB multipart request cap. Keep each individual dashboard file at or below
+25 MiB and allow room for multipart overhead. The single worker processes the
 queued evaluations one at a time and gives customer detections priority.
 
 `evaluations.db` is included in the nightly encrypted backup. Audio files remain
@@ -559,7 +560,7 @@ Then rebuild (§4) and redeploy (§11) so the new bundle is baked into the image
 ```bash
 python bundle_registry.py rollback --actor "firstname.lastname" --reason "regression in prod"
 python bundle_registry.py active
-python bundle_registry.py verify v9h
+python bundle_registry.py verify <version>   # whatever `active` printed
 ```
 
 ### Restore from backup
@@ -582,11 +583,11 @@ computed over exact bytes, and any line-ending translation breaks verification.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| api never becomes healthy, logs show a bundle error | `startup_check()` failing closed on a missing/tampered bundle | `docker compose ... run --rm api python bundle_registry.py verify v9h`; rebuild with a fresh `pull --active` |
+| api never becomes healthy, logs show a bundle error | `startup_check()` failing closed on a missing/tampered bundle | `docker compose ... run --rm api python bundle_registry.py verify v9i`; rebuild with a fresh `pull --active` |
 | api healthy, Caddy will not start | Caddy waits on `service_healthy` | wait out the 180 s `start_period`; check `logs api` |
 | Backend gets a TLS verification error | Caddy's internal root not trusted, or `caddy-data` was recreated | redo §7.1 |
 | Backend gets connection refused from outside the VPC | working as designed | traffic must originate from the backend's private IP |
-| `413` on an upload the API would accept | MiB vs MB mismatch | `deploy/Caddyfile` must say `25MiB`, matching `VOICEGUARD_MAX_UPLOAD_MB=25` |
+| `413` on an upload the API would accept | multipart body exceeds the file cap plus framing allowance | `deploy/Caddyfile` must say `26MiB` when `VOICEGUARD_MAX_UPLOAD_MB=25` |
 | `/drift` always empty | no monitor run yet, or `DRIFT_OUTPUT_DIR` overridden off `/data` | §8.2; `curl .../drift` reports the `output_dir` it read |
 | Jobs queue up, results are slow | one worker saturated | `docker compose -f docker-compose.prod.yml up -d --scale worker=2` — `jobs.claim_next` uses `BEGIN IMMEDIATE` and the audit log takes an OS file lock, so extra workers are safe |
 | Disk filling | uploads not cleaned, or drift reports accumulating | worker deletes inputs after processing; prune old `drift_report_*` files in `/data/drift` |
@@ -597,6 +598,6 @@ computed over exact bytes, and any line-ending translation breaks verification.
 docker compose -f docker-compose.prod.yml logs -f api worker caddy
 docker compose -f docker-compose.prod.yml exec api python auth.py list
 docker compose -f docker-compose.prod.yml run --rm api python bundle_registry.py active
-docker compose -f docker-compose.prod.yml run --rm api python bundle_registry.py log v9h
+docker compose -f docker-compose.prod.yml run --rm api python bundle_registry.py log v9i
 curl -sk https://localhost:8443/ping | python3 -m json.tool
 ```

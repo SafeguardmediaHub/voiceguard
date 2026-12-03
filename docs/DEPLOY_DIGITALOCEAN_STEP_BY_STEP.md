@@ -54,6 +54,7 @@ wrong. Check the tag before you paste.
 - [Phase 17 — Drift monitoring](#phase-17--drift-monitoring)
 - [Phase 18 — Monitoring and alerts](#phase-18--monitoring-and-alerts)
 - [Phase 19 — Go-live checklist](#phase-19--go-live-checklist)
+- [Phase 20 — Internal evaluation dashboard](#phase-20--internal-evaluation-dashboard)
 - [Day-2 operations](#day-2-operations)
 - [Troubleshooting](#troubleshooting)
 - [Appendix A — What it costs](#appendix-a--what-it-costs)
@@ -840,7 +841,7 @@ Line by line:
 | `VG_BIND_IP` | The private IP from [10.2](#102--vg-droplet--read-the-private-address) | Caddy binds here and nowhere else. `0.0.0.0` would expose the detector publicly |
 | `VG_PORT` | `8443` | Must match the firewall rule from [11.2](#112--panel--inbound-rules) |
 | `WORKERS` | `3` | 3 gunicorn workers on 4 vCPU leaves headroom for the worker container |
-| `VOICEGUARD_MAX_UPLOAD_MB` | `25` | Must agree with `request_body max_size 25MiB` in `deploy/Caddyfile` |
+| `VOICEGUARD_MAX_UPLOAD_MB` | `25` | Per-file cap; Caddy caps the multipart request at `26MiB` to allow framing |
 | `VOICEGUARD_ALLOWED_ORIGINS` | *(empty)* | Empty means no browser origin is allowed — correct for server-to-server |
 
 Save in nano with **Ctrl+O**, **Enter**, then **Ctrl+X**.
@@ -1016,18 +1017,20 @@ curl -H "Authorization: Bearer $KEY" \
 handles polling, `429` + `Retry-After`, and pre-flight size rejection. Start from
 it rather than writing your own.
 
-**The 25 MB cap is enforced in three places** — your backend client, Caddy's
-`request_body max_size 25MiB`, and `VOICEGUARD_MAX_UPLOAD_MB`. All three must
-agree, and note that Caddy uses **MiB** (26,214,400 bytes) deliberately: `25MB`
-would be parsed as decimal and reject uploads the API would have accepted.
+**The file cap is 25 MiB.** The API copies each file in bounded chunks and rejects
+oversized files. Both the API and Caddy cap the full multipart request at 26 MiB,
+leaving 1 MiB for framing. The API cap also applies to a tunnel connected directly
+to `api:7860`. Caddy uses **MiB**; `26MB` would mean fewer bytes than `26MiB`.
 
 ---
 
 ## Phase 16 — Nightly encrypted backups
 
 `deploy/backup.py` snapshots `jobs.db` through SQLite's **online backup API** — a
-plain file copy of a WAL-mode database is not consistent — plus `auth_keys.json`
-and `governance/audit_log.jsonl`, optionally Fernet-encrypted, to Spaces.
+plain file copy of a WAL-mode database is not consistent — plus `auth_keys.json`,
+`governance/audit_log.jsonl`, and `evaluations.db`, optionally Fernet-encrypted,
+to Spaces. Raw evaluation audio stays on the volume and is covered by a Droplet
+snapshot rather than a nightly Spaces copy.
 
 ### 16.1 💻 WORKSTATION — Generate the encryption key
 
@@ -1119,7 +1122,7 @@ go-live, and repeat weekly. Snapshots are billed per GB stored.
 
 | Volume | Holds | Losing it means |
 |---|---|---|
-| `voiceguard_vg-data` | `jobs.db`, `auth_keys.json`, `governance/audit_log.jsonl`, `drift/`, transient uploads | Every client API key is revoked; the audit chain of custody is broken |
+| `voiceguard_vg-data` | `jobs.db`, `evaluations.db`, `evaluations/`, `auth_keys.json`, `governance/audit_log.jsonl`, `drift/`, transient uploads | Every client API key is revoked; the audit chain of custody and evaluation history are lost |
 | `voiceguard_caddy-data` | Caddy's internal CA + issued certs | Every backend that trusted the old root fails TLS until re-pinned |
 | `voiceguard_caddy-config` | Caddy autosave config | Nothing important |
 
@@ -1172,7 +1175,7 @@ docker compose -f docker-compose.prod.yml run --rm \
 
 ```bash
 cat >/etc/cron.d/voiceguard-drift <<'EOF'
-30 3 * * * root cd /srv/voiceguard && /usr/bin/docker compose -f docker-compose.prod.yml run --rm -v /srv/voiceguard/valset:/valset:ro -e DRIFT_VAL_MANIFEST=/valset/val.json api python drift_monitor_3.py --run >>/var/log/voiceguard-drift.log 2>&1
+30 3 * * * root cd /srv/voiceguard && /usr/bin/docker compose -f docker-compose.prod.yml run --rm -v /srv/voiceguard/valset:/valset:ro -e DRIFT_VAL_MANIFEST=/valset/val.json api python drift_monitor_3.py >>/var/log/voiceguard-drift.log 2>&1
 EOF
 chmod 644 /etc/cron.d/voiceguard-drift
 ```
@@ -1292,7 +1295,7 @@ catch a misconfigured firewall.
 - [ ] On the backend: `curl https://voiceguard.internal:8443/ping` succeeds **without `-k`**
 - [ ] A real `POST /detect` returns `202` with a `job_id`
 - [ ] Polling `/jobs/{job_id}` eventually returns a verdict
-- [ ] An upload over 25 MB is rejected with `413`
+- [ ] An upload over 25 MiB is rejected with `413`
 
 **Operations**
 
@@ -1313,6 +1316,64 @@ catch a misconfigured firewall.
 - [ ] There is **no automated deploy**. `.github/workflows/ci.yml` runs tests only — build, push and deploy are manual
 - [ ] **Single point of failure.** One droplet, vertical scaling only. The next step if load grows is moving the SQLite queue to managed Postgres and adding a second droplet
 - [ ] **Rate limiting is per-process.** `request_protection.py` keeps counters in memory, so the effective limit scales with worker count and does not aggregate across them
+
+---
+
+## Phase 20 — Internal evaluation dashboard
+
+The internal dashboard at `/admin/evaluations` makes fortnightly or monthly
+labelled evaluation repeatable. It uploads candidate clips, sends them to the
+existing worker, and displays a per-batch, per-source date history of fake catch
+rate or real false-positive rate. It does **not** alter the frozen nightly drift
+manifest or baseline.
+
+### 20.1 🖥️ VG DROPLET — Create a dashboard-only admin key
+
+After deploying the image containing this feature, create a separate scoped key:
+
+```bash
+cd /srv/voiceguard
+docker compose -f docker-compose.prod.yml exec api \
+  python auth.py create --client "evaluation-dashboard" --scope admin
+```
+
+Store the plaintext shown once in a password manager. A normal backend detection
+key cannot read or upload dashboard data.
+
+### 20.2 Using the dashboard safely
+
+Access it only through the private backend (or a temporary SSH tunnel), at:
+
+```text
+https://voiceguard.internal:8443/admin/evaluations
+```
+
+Enter the admin key for the current browser tab, create a batch, choose a
+lowercase source (`elevenlabs_v3`, `noizai`, `phone_recordings`) and choose its
+known label. A source is permanently one label: do not use the same source name
+for both real and fake audio. The page uploads the files, queues evaluation, and
+shows progress plus completed per-category rates by date.
+
+Use **Review** on a batch to inspect each filename, score, final verdict,
+cascade resolution, sub-model signals (LCNN, AASIST, Wav2Vec, RawNet3), and
+XGBoost fusion contributions when the ensemble ran. False negatives and false
+positives are marked as hard cases. Export their CSV manifest or download their
+original audio only after confirming ground truth, consent, and provenance; this
+is a candidate-selection aid, not an automatic fine-tuning or re-baselining step.
+
+The page sends large selections in sequential groups of at most 10 files or
+20 MiB, so a 50–100 clip batch is safe even though Caddy caps each multipart
+request at 26 MiB. Keep each individual dashboard file at or below 25 MiB and
+allow room for multipart overhead. Evaluations queue behind customer work and
+are scored one at a time by the current worker.
+
+Use only clips with known ground truth and appropriate consent/licensing. The
+files are retained on `voiceguard_vg-data` as evaluation evidence; `evaluations.db`
+is encrypted in the nightly backup but audio is retained by Droplet snapshots.
+Establish a retention/deletion policy before adding customer audio. New dashboard batches are
+candidate evaluations, not automatic additions to `/srv/voiceguard/valset/val.json`.
+Review them, archive the previous baseline, then re-baseline deliberately only
+when changing the permanent monitoring corpus.
 
 ---
 
@@ -1389,7 +1450,7 @@ python bundle_registry.py log v9h
 docker compose -f docker-compose.prod.yml down
 
 # Decrypt with VOICEGUARD_BACKUP_KEY if it was set, then:
-cp jobs.db auth_keys.json /var/lib/docker/volumes/voiceguard_vg-data/_data/
+cp jobs.db evaluations.db auth_keys.json /var/lib/docker/volumes/voiceguard_vg-data/_data/
 mkdir -p /var/lib/docker/volumes/voiceguard_vg-data/_data/governance
 cp audit_log.jsonl /var/lib/docker/volumes/voiceguard_vg-data/_data/governance/
 
@@ -1432,7 +1493,7 @@ docker system df
 | Backend gets connection refused | Working as designed | Traffic must originate from the backend's **private** IP inside the VPC |
 | `docker compose up` says `VG_BIND_IP` is unset | `.env` missing or in the wrong directory | It must sit beside `docker-compose.prod.yml` in `/srv/voiceguard` |
 | `Cannot assign requested address` on start | `VG_BIND_IP` is not an address this droplet actually holds | Re-run [10.2](#102--vg-droplet--read-the-private-address) and correct `.env` |
-| `413` on an upload the API would accept | MiB vs MB mismatch | `deploy/Caddyfile` must say `25MiB`, matching `VOICEGUARD_MAX_UPLOAD_MB=25` |
+| `413` on an upload the API would accept | Multipart framing exceeded the whole-request cap | `deploy/Caddyfile` must say `26MiB` when `VOICEGUARD_MAX_UPLOAD_MB=25` |
 | `/drift` always empty | No monitor run yet, or `DRIFT_OUTPUT_DIR` overridden off `/data` | [Phase 17](#phase-17--drift-monitoring). `curl .../drift` reports the `output_dir` it actually read |
 | Jobs queue up, results slow | One worker saturated | `docker compose -f docker-compose.prod.yml up -d --scale worker=2` |
 | Disk filling | Old images, or drift reports accumulating | `docker image prune -a --filter "until=720h"`; prune old `drift_report_*` in `/data/drift`. The worker already deletes inputs after processing |
