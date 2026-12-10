@@ -9,6 +9,12 @@ import json
 import sys
 from pathlib import Path
 
+# Docker invokes this file by path. In that mode Python puts /app/scripts,
+# rather than /app, on sys.path, so the bundle verifier must add the app root.
+APP_ROOT = Path(__file__).resolve().parent.parent
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+
 
 FORBIDDEN_TOP_LEVEL = {
     ".git", ".aws", ".ssh", "audit", "auth_keys.json", "jobs_input",

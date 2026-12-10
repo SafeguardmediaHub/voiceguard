@@ -1,6 +1,8 @@
 """Verify that the final-image gate catches real packaging regressions."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from scripts.verify_release_image import problems
@@ -29,6 +31,19 @@ def _minimal_image(root):
 def test_release_gate_accepts_minimal_expected_image(tmp_path):
     _minimal_image(tmp_path)
     assert problems(tmp_path) == []
+
+
+def test_release_gate_cli_accepts_minimal_expected_image(tmp_path):
+    _minimal_image(tmp_path)
+    script = Path(__file__).resolve().parent.parent / "scripts/verify_release_image.py"
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path)],
+        cwd=script.parent.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_release_gate_rejects_credentials_databases_and_corpora(tmp_path):
