@@ -53,6 +53,15 @@ def test_encrypt_round_trip(tmp_path):
     assert Fernet(key.encode()).decrypt(blob).decode() == '{"key_id": "k_abc"}'
 
 
+def test_streaming_backup_is_fernet_compatible_across_chunks(tmp_path):
+    key = Fernet.generate_key().decode()
+    payload = os.urandom(2 * 1024 * 1024 + 37)
+    source = tmp_path / "large.db"
+    source.write_bytes(payload)
+    encrypted = backup.encrypt_file(str(source), str(tmp_path / "large.db.enc"), key)
+    assert Fernet(key.encode()).decrypt(open(encrypted, "rb").read()) == payload
+
+
 def test_run_backup_uploads_both_artifacts_under_a_dated_prefix(tmp_path, fake_s3):
     data = tmp_path / "data"
     data.mkdir()

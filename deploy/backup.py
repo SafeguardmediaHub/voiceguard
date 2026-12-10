@@ -21,11 +21,14 @@ Run from cron on the droplet — see docs/RUNBOOK-deploy.md:
     python deploy/backup.py --data-dir /var/lib/docker/volumes/voiceguard_vg-data/_data
 """
 import argparse
+import base64
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -54,15 +57,44 @@ def snapshot_sqlite(src_path, dest_path):
 
 
 def encrypt_file(src_path, dest_path, key):
-    """Fernet-encrypt src_path to dest_path. `key` is a urlsafe-base64 Fernet key."""
-    from cryptography.fernet import Fernet
+    """Write a Fernet-compatible token without loading the whole file into RAM."""
+    from cryptography.hazmat.primitives import hashes, hmac, padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-    token = Fernet(key.encode() if isinstance(key, str) else key)
-    with open(src_path, "rb") as f:
-        blob = token.encrypt(f.read())
+    validate_backup_key(key)
+    key_bytes = base64.urlsafe_b64decode(key.encode() if isinstance(key, str) else key)
+    signing_key, encryption_key = key_bytes[:16], key_bytes[16:]
+    header = b"\x80" + struct.pack(">Q", int(time.time())) + os.urandom(16)
+    mac = hmac.HMAC(signing_key, hashes.SHA256())
+    mac.update(header)
+    encryptor = Cipher(algorithms.AES(encryption_key), modes.CBC(header[9:])).encryptor()
+    padder = padding.PKCS7(algorithms.AES.block_size).padder()
+
     os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
-    with open(dest_path, "wb") as f:
-        f.write(blob)
+    # os.open fixes the output mode independently of the caller's umask.
+    fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as output, open(src_path, "rb") as source:
+        carry = b""
+
+        def write_encoded(raw):
+            nonlocal carry
+            raw = carry + raw
+            length = (len(raw) // 3) * 3
+            if length:
+                output.write(base64.urlsafe_b64encode(raw[:length]))
+            carry = raw[length:]
+
+        write_encoded(header)
+        while chunk := source.read(1024 * 1024):
+            ciphertext = encryptor.update(padder.update(chunk))
+            mac.update(ciphertext)
+            write_encoded(ciphertext)
+        ciphertext = encryptor.update(padder.finalize()) + encryptor.finalize()
+        mac.update(ciphertext)
+        write_encoded(ciphertext)
+        write_encoded(mac.finalize())
+        if carry:
+            output.write(base64.urlsafe_b64encode(carry))
     return dest_path
 
 
