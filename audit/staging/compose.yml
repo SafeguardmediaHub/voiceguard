@@ -1,0 +1,139 @@
+# Local-only, credential-free validation of the worker isolation configuration.
+name: voiceguard-security-staging
+services:
+  parser-init:
+    image: ${VOICEGUARD_STAGING_PARSER_IMAGE:-voiceguard-security-parser:local}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown 10002:10001 /run/voiceguard-parser && chmod 2770 /run/voiceguard-parser"]
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    network_mode: none
+    read_only: true
+    restart: "no"
+
+  media-parser:
+    stop_grace_period: 120s
+    image: ${VOICEGUARD_STAGING_PARSER_IMAGE:-voiceguard-security-parser:local}
+    user: "10002:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    environment:
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_MAX_AUDIO_SECONDS: "30"
+      VOICEGUARD_MAX_UPLOAD_MB: "25"
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: "25"
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    depends_on:
+      parser-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; assert os.path.exists('/run/voiceguard-parser/parser.sock')"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    restart: "no"
+
+  state-init:
+    image: voiceguard-security-staging:local
+    entrypoint: ["/bin/sh", "/app/deploy/init-isolated-state.sh"]
+    volumes:
+      - vg-data:/data
+    network_mode: none
+    read_only: true
+    restart: "no"
+
+  api:
+    image: voiceguard-security-staging:local
+    command: ["api"]
+    environment:
+      WORKERS: "1"
+      PORT: "7860"
+      VOICEGUARD_AUTH_KEYS: /data/auth_keys.json
+      VOICEGUARD_SHARED_INPUT_GID: "10001"
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
+      VOICEGUARD_MAX_AUDIO_SECONDS: "30"
+      VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY: "120"
+      VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY: "240"
+    volumes:
+      - vg-data:/data
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/ping', timeout=5)"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+    networks: [staging]
+
+  worker:
+    image: voiceguard-security-staging:local
+    command: ["worker"]
+    user: "10001:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2.0
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=512m"]
+    environment:
+      HOME: /tmp
+      USER: voiceguard
+      LOGNAME: voiceguard
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
+      PYTHONDONTWRITEBYTECODE: "1"
+      VOICEGUARD_MODEL_STORE: /app/model_store
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
+      VOICEGUARD_MAX_AUDIO_SECONDS: "30"
+      VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY: "120"
+      VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY: "240"
+      VOICEGUARD_MAX_JOB_ATTEMPTS: "2"
+      VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS: "2"
+      VOICEGUARD_MAX_JOB_WALL_SECONDS: "300"
+      VOICEGUARD_MAX_EVAL_WALL_SECONDS: "300"
+      VOICEGUARD_WORKER_HEARTBEAT_SECONDS: "5"
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_REQUIRE_MEDIA_PARSER: "1"
+      VOICEGUARD_MAX_UPLOAD_MB: "25"
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: "25"
+    volumes:
+      - type: volume
+        source: vg-data
+        target: /data/state
+        volume:
+          subpath: state
+      - parser-socket:/run/voiceguard-parser:ro
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+      media-parser:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  staging:
+    internal: true
+
+volumes:
+  vg-data:
+  parser-socket:
