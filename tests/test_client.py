@@ -93,6 +93,18 @@ def test_submit_honours_retry_after_on_429(clip, monkeypatch):
     assert slept == [3.0]
 
 
+def test_submit_honours_retry_after_on_service_capacity(clip, monkeypatch):
+    slept = []
+    monkeypatch.setattr("voiceguard_client.time.sleep", slept.append)
+    s = FakeSession([
+        FakeResponse(503, {"error": "service job capacity reached"}, headers={"Retry-After": "7"}),
+        FakeResponse(202, {"job_id": "j-3", "status": "queued"}),
+    ])
+    c = VoiceGuardClient("https://x", "k", session=s)
+    assert c.submit(clip) == "j-3"
+    assert slept == [7.0]
+
+
 def test_oversized_file_is_rejected_before_upload(tmp_path):
     big = tmp_path / "big.wav"
     big.write_bytes(b"\0" * (26 * 1024 * 1024))

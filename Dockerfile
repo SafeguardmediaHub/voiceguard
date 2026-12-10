@@ -41,10 +41,16 @@ COPY model_store /app/model_store
 # Application code (models/, data/, scratch excluded via .dockerignore).
 COPY . .
 
+# Check the filesystem produced by COPY, before any CI job may push this image.
+# This catches newly added local corpora, credential files and database copies
+# even if a source-tree .dockerignore test misses the actual build context.
+RUN python scripts/verify_release_image.py /app
+
 ENV VOICEGUARD_FFMPEG=ffmpeg \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     VOICEGUARD_MODEL_STORE=/app/model_store \
+    VOICEGUARD_REQUIRE_APPROVED_BUNDLE=1 \
     VOICEGUARD_JOBS_DB=/data/jobs.db \
     VOICEGUARD_JOBS_INPUT=/data/jobs_input \
     VOICEGUARD_EVALUATION_DB=/data/evaluations.db \
@@ -59,7 +65,7 @@ EXPOSE 7860
 COPY deploy/docker-entrypoint.sh /usr/local/bin/entrypoint.sh
 # Build contexts copied from Windows can carry CRLF endings.  Normalize the
 # entrypoint inside the Linux image so its /usr/bin/env bash shebang is valid.
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /app/deploy/init-isolated-state.sh \
     && chmod +x /usr/local/bin/entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["api"]

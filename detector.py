@@ -35,6 +35,7 @@ f_min=20, f_max=8000, mel_scale='htk') + AmplitudeToDB(top_db=80). Verified to
 reproduce the validated cascade routing on held-out clips.
 """
 import os, json, time, hashlib, math
+from datetime import datetime, timezone
 import numpy as np
 import torch
 import torch.nn as nn
@@ -442,11 +443,13 @@ MEL_FREQS_HZ = [round(_mel_to_hz_htk(m.item()), 1) for m in _MEL_M_PTS[1:-1]]
 def wav_to_mel(wav_1d):
     """wav_1d: 1-D float tensor (CHUNK samples). Returns (1,1,80,T') mel, per-
     sample standardized — matches the LCNN training/teacher transform."""
+    # The window/filterbank are built on the CPU at import; follow the input's device
+    # (VOICEGUARD_DEVICE=cuda on Kaggle). .to() is a no-op when already there.
     spec = torch.stft(wav_1d, n_fft=N_FFT, hop_length=HOP_LENGTH,
-                      win_length=WIN_LENGTH, window=_MEL_WINDOW,
+                      win_length=WIN_LENGTH, window=_MEL_WINDOW.to(wav_1d.device),
                       center=True, pad_mode="reflect", return_complex=True)
     power = spec.abs() ** 2                                       # (freq, time)
-    mel = torch.matmul(power.transpose(0, 1), _MEL_FB).transpose(0, 1)  # (80, T')
+    mel = torch.matmul(power.transpose(0, 1), _MEL_FB.to(wav_1d.device)).transpose(0, 1)  # (80, T')
     mel_db = 10.0 * torch.log10(torch.clamp(mel, min=1e-10))      # AmplitudeToDB(power)
     mel_db = torch.clamp(mel_db, min=float(mel_db.max()) - 80.0)  # top_db=80 floor
     mel_db = (mel_db - mel_db.mean()) / (mel_db.std() + 1e-8)     # per-sample norm
@@ -510,8 +513,10 @@ def _verify_bundle_before_load(version, manifest):
     This runs BEFORE the torch.load calls below, and that ordering is the point:
     the registry hashes artifacts at promote and pull time, so without this check a
     serving process trusts whatever happens to be on disk at startup. Because
-    torch.load(weights_only=False) unpickles, anything able to write into
-    model_store/ would otherwise get code execution inside the API process.
+    Historical unrestricted checkpoint loading could execute code from a
+    modified model_store artifact. The loader now uses weights_only=True with
+    a narrow NumPy metadata allowlist; independent source approval is also
+    checked before any checkpoint is deserialized.
 
     Verifying after the load would be theatre — the pickle has already run.
 
@@ -520,6 +525,8 @@ def _verify_bundle_before_load(version, manifest):
     the fallback still works. Every registry-resolved bundle is verified.
     """
     if manifest is None:
+        if os.environ.get("VOICEGUARD_REQUIRE_APPROVED_BUNDLE") == "1":
+            raise RuntimeError("legacy model fallback has no independent approval")
         print(f"  [integrity] WARNING: {version} is the pre-registry fallback layout; "
               "no recorded hashes exist, so artifacts are loaded UNVERIFIED")
         return
@@ -536,10 +543,18 @@ def _verify_bundle_before_load(version, manifest):
             + "\nThe artifacts on disk are not what was registered. Restore them or "
               "`python bundle_registry.py pull --active`; do not start the server "
               "until this is resolved.")
+    from bundle_registry import verify_approved_bundle
+    verify_approved_bundle(os.path.dirname(_BUNDLE_PATHS["aasist"]), _Registry().store_dir)
     print(f"  [integrity] {version}: all artifacts match their registered sha256")
 
 
 _verify_bundle_before_load(ACTIVE_VERSION, _ACTIVE_MANIFEST)
+_bundle_manifest_path = os.path.join(os.path.dirname(_BUNDLE_PATHS["aasist"]), "bundle.json")
+if _ACTIVE_MANIFEST is not None:
+    with open(_bundle_manifest_path, "rb") as _manifest_stream:
+        _ACTIVE_BUNDLE_SHA256 = hashlib.file_digest(_manifest_stream, "sha256").hexdigest()
+else:
+    _ACTIVE_BUNDLE_SHA256 = None
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -551,7 +566,8 @@ torch.backends.cudnn.enabled = False   # RawNet3 GRU backward compat (harmless o
 
 
 def _load_ckpt(path):
-    return torch.load(path, map_location=DEVICE, weights_only=False)
+    from safe_model_load import load_checkpoint
+    return load_checkpoint(path, DEVICE)
 
 
 def _state(ck, *keys):
@@ -723,8 +739,8 @@ def _write_audit_log(audit_id, intake_sha256, verdict, score, model_versions):
     (governance/audit_log.jsonl) for this detection. Each entry embeds the prior
     entry's hash, so any later edit, deletion, or reorder is detectable with
     `python governance.py verify-chain` — a plain jsonl line (the earlier design)
-    could be edited undetectably. Never fatal: an audit-write failure must not
-    fail a detection the caller already paid for.
+    could be edited undetectably. An audit failure is returned to the caller
+    as an explicit unavailable state; no audit ID is claimed for that result.
 
     Concurrency: governance.AuditLog.append serializes the read-then-append under
     an OS file lock, so the chain stays intact even with several writers (e.g. a
@@ -732,17 +748,9 @@ def _write_audit_log(audit_id, intake_sha256, verdict, score, model_versions):
     worker.py, and startup_check() passes audit=False so boot-time smoke checks
     never enter the chain-of-custody log at all — but correctness no longer
     depends on that remaining true."""
-    try:
-        import governance
-        governance.AuditLog().append(
-            audit_id=audit_id,
-            intake_sha256=intake_sha256,
-            model_versions=model_versions,
-            score=round(float(score), 4),
-            verdict=verdict,
-        )
-    except Exception as e:
-        print(f"  audit log write failed: {e}")
+    from audit_receipt import record_detection
+    return record_detection(audit_id, intake_sha256, verdict, score,
+                            model_versions, _ACTIVE_BUNDLE_SHA256)
 
 
 def merge_chunks_to_segments(chunk_results):
@@ -825,7 +833,7 @@ except Exception as e:
 # ══════════════════════════════════════════════════════════════════════════
 #  Detection
 # ══════════════════════════════════════════════════════════════════════════
-def detect(file_path, audit=True):
+def detect(file_path, audit=True, on_decoded=None):
     """V9 cascade detection over a chunked long-audio pipeline.
 
     audit=True writes a tamper-evident audit-log entry for this detection (the
@@ -834,38 +842,50 @@ def detect(file_path, audit=True):
     chain-of-custody log or interleave appends across concurrent boots."""
     t0 = time.time()
     max_seconds = max_audio_seconds()
-    audio_info = probe_audio(file_path, FFPROBE)
-    reject_declared_overlong(audio_info, max_seconds)
+    # Bind the audit receipt to the bytes submitted to the parser. A mutable
+    # local path must never produce a result for one file and a hash of another.
+    with open(file_path, "rb") as source:
+        intake_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    parser_socket = os.environ.get("VOICEGUARD_MEDIA_PARSER_SOCKET")
+    if parser_socket:
+        from media_parser_client import parse_media
+        audio_info, metadata_result, c2pa_result, wav_path = parse_media(
+            file_path, parser_socket, max_seconds)
+    else:
+        if os.environ.get("VOICEGUARD_REQUIRE_MEDIA_PARSER") == "1":
+            raise RuntimeError("Required media parser is not configured")
+        audio_info = probe_audio(file_path, FFPROBE)
+        reject_declared_overlong(audio_info, max_seconds)
+
+        # Direct parsing is retained for offline tools and the trusted startup
+        # fixture. Container workers require the separate parser service.
+        if METADATA_AVAILABLE:
+            try:
+                metadata_result = analyze_metadata(file_path)
+            except Exception as e:
+                metadata_result = {'available': False, 'findings': [], 'lean': 'neutral',
+                                   'summary': 'Metadata analysis failed', 'error': str(e)}
+        else:
+            metadata_result = {'available': False, 'findings': [], 'lean': 'neutral',
+                               'summary': 'Metadata analysis unavailable', 'error': None}
+        if C2PA_AVAILABLE:
+            try:
+                c2pa_result = validate_c2pa(file_path)
+            except Exception as e:
+                c2pa_result = {'available': False, 'has_credentials': False,
+                               'format_supported': False, 'error': str(e),
+                               'message': 'C2PA validation failed'}
+        else:
+            c2pa_result = {'available': False, 'has_credentials': False,
+                           'format_supported': False, 'error': 'Module not loaded',
+                           'message': 'C2PA validation unavailable'}
+        wav_path = file_path + "_converted.wav"
     codec = audio_info["codec"]
 
-    # Metadata forensics (Phase 4)
-    if METADATA_AVAILABLE:
-        try:
-            metadata_result = analyze_metadata(file_path)
-        except Exception as e:
-            metadata_result = {'available': False, 'findings': [], 'lean': 'neutral',
-                               'summary': 'Metadata analysis failed', 'error': str(e)}
-    else:
-        metadata_result = {'available': False, 'findings': [], 'lean': 'neutral',
-                           'summary': 'Metadata analysis unavailable', 'error': None}
-
-    # C2PA content credentials (Phase 4)
-    if C2PA_AVAILABLE:
-        try:
-            c2pa_result = validate_c2pa(file_path)
-        except Exception as e:
-            c2pa_result = {'available': False, 'has_credentials': False,
-                           'format_supported': False, 'error': str(e),
-                           'message': 'C2PA validation failed'}
-    else:
-        c2pa_result = {'available': False, 'has_credentials': False,
-                       'format_supported': False, 'error': 'Module not loaded',
-                       'message': 'C2PA validation unavailable'}
-
     # ── Load + decode audio (ffmpeg → 16k mono → float; NO peak normalization) ──
-    wav_path = file_path + "_converted.wav"
     try:
-        convert_to_wav_limited(file_path, wav_path, FFMPEG, max_seconds, sample_rate=SR)
+        if not parser_socket:
+            convert_to_wav_limited(file_path, wav_path, FFMPEG, max_seconds, sample_rate=SR)
         validate_decoded_wav(wav_path, max_seconds, sample_rate=SR)
         from scipy.io import wavfile as scipy_wav
         rate, data = scipy_wav.read(wav_path)
@@ -886,6 +906,13 @@ def detect(file_path, audit=True):
         try: os.unlink(wav_path)
         except Exception: pass
 
+    duration = wav.shape[-1] / SR
+    with open(file_path, "rb") as source:
+        parsed_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    if parsed_sha256 != intake_sha256:
+        raise RuntimeError("Audio input changed during parsing")
+    if on_decoded is not None:
+        on_decoded(duration)
     y = wav.squeeze(0).numpy()
 
     # AudioSeal watermark (Phase 4)
@@ -912,7 +939,6 @@ def detect(file_path, audit=True):
                           'summary': '', 'error': 'Module not loaded'}
 
     silence_ratio = float((np.abs(y) < 0.005).mean())
-    duration      = wav.shape[-1] / SR
 
     # ── Chunk into 4s windows with 50% overlap ──────────────────────────────
     chunk_samples = int(4.0 * SR)
@@ -976,9 +1002,11 @@ def detect(file_path, audit=True):
 
     verdict = verdict_from_score(score)
 
-    with open(file_path, "rb") as f:
-        sha256_full = hashlib.sha256(f.read()).hexdigest()
-    sha256 = sha256_full[:16] + "..."          # truncated for the response display
+    with open(file_path, "rb") as source:
+        sha256_full = hashlib.file_digest(source, "sha256").hexdigest()
+    if sha256_full != intake_sha256:
+        raise RuntimeError("Audio input changed during analysis")
+    sha256_short = sha256_full[:16] + "..."    # UI display only; result carries full hash
 
     audit_id   = explain_signals.new_audit_id()
     confidence = explain_signals.compute_confidence([c['score'] for c in chunk_results], score)
@@ -1018,8 +1046,11 @@ def detect(file_path, audit=True):
             print(f"  adversarial monitor failed: {e}")
 
     if audit:
-        # Full intake hash into the durable audit record (not the truncated display).
-        _write_audit_log(audit_id, sha256_full, verdict, score, _active_model_versions())
+        audit_receipt = _write_audit_log(
+            audit_id, sha256_full, verdict, score, _active_model_versions())
+    else:
+        audit_receipt = {"audit_status": "not_requested", "audit_id": None,
+                         "audit_entry_hash": None, "audit_timestamp": None}
 
     # Explainability (Phase 3)
     try:
@@ -1063,11 +1094,15 @@ def detect(file_path, audit=True):
         },
         "policy":        policy,
         "model_version": "V9",
-        "sha256":        sha256,
+        "sha256":        sha256_full,
+        "sha256_short":  sha256_short,
+        "bundle_version": ACTIVE_VERSION,
+        "bundle_sha256": _ACTIVE_BUNDLE_SHA256,
+        "analysis_timestamp": datetime.now(timezone.utc).isoformat(),
         "elapsed":       round(time.time() - t0, 2),
         "timestamp":     time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "explanation":      explanation,
-        "audit_id":     audit_id,
+        **audit_receipt,
         "confidence":   confidence,
         "heatmap":      heatmap,
         "shap":         shap,

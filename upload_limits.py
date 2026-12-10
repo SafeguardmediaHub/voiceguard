@@ -27,6 +27,13 @@ def file_limit_bytes(evaluation=False):
     return mb * MIB
 
 
+def admin_body_limit_bytes():
+    kb = int(os.environ.get("VOICEGUARD_ADMIN_MAX_BODY_KB", "256"))
+    if kb < 1:
+        raise ValueError("VOICEGUARD_ADMIN_MAX_BODY_KB must be at least 1 KiB")
+    return kb * 1024
+
+
 def copy_upload_limited(source, destination, max_bytes):
     """Copy a file-like upload with bounded reads, rejecting excess bytes."""
     if max_bytes < 1:
@@ -45,6 +52,25 @@ def copy_upload_limited(source, destination, max_bytes):
     return written
 
 
+def prepare_worker_input(fd):
+    """Grant the isolated worker read access before publishing an uploaded file.
+
+    NamedTemporaryFile starts at 0600, which a different container UID cannot
+    read. Work on the open descriptor so a path swap cannot redirect chmod/chown.
+    The group is explicit only in deployments that use separate API/worker UIDs.
+    """
+    configured = os.environ.get("VOICEGUARD_SHARED_INPUT_GID")
+    if not configured:
+        return
+    gid = int(configured)
+    if gid < 1:
+        raise ValueError("VOICEGUARD_SHARED_INPUT_GID must be positive")
+    if not hasattr(os, "fchown") or not hasattr(os, "fchmod"):
+        raise RuntimeError("isolated worker input sharing requires POSIX file descriptors")
+    os.fchown(fd, -1, gid)
+    os.fchmod(fd, 0o640)
+
+
 class LimitUploadBody:
     """Cap the raw multipart body before Starlette parses and spools its files."""
 
@@ -56,10 +82,12 @@ class LimitUploadBody:
             return await self.app(scope, receive, send)
         path = scope.get("path", "")
         evaluation = (path.startswith("/admin/evaluations/api/batches/") and path.endswith("/files"))
-        if path != "/detect" and not evaluation:
+        admin_mutation = path.startswith("/admin/evaluations/api/")
+        if path != "/detect" and not admin_mutation:
             return await self.app(scope, receive, send)
 
-        limit = file_limit_bytes(evaluation) + MULTIPART_OVERHEAD
+        limit = (file_limit_bytes(evaluation) + MULTIPART_OVERHEAD
+                 if path == "/detect" or evaluation else admin_body_limit_bytes())
         for name, value in scope.get("headers", []):
             if name.lower() == b"content-length":
                 try:

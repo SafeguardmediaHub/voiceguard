@@ -28,6 +28,27 @@ def test_fake_report_content():
     assert "A. Analyst" in h
 
 
+def test_report_shows_exact_bundle_and_audit_state():
+    result = _res(0.7, "LIKELY_FAKE")
+    result.update({"sha256": "a" * 64, "bundle_version": "v9i",
+                   "bundle_sha256": "b" * 64, "audit_status": "recorded",
+                   "audit_entry_hash": "c" * 64,
+                   "analysis_timestamp": "2026-12-08T12:00:00+00:00"})
+    report = fr.build_report_html(result)
+    assert "a" * 64 in report and "b" * 64 in report and "c" * 64 in report
+    assert "v9i" in report and "recorded" in report
+    assert "2026-12-08T12:00:00+00:00" in report
+
+
+def test_unavailable_audit_is_not_described_as_verified():
+    result = _res(0.7, "LIKELY_FAKE")
+    result.update({"audit_id": None, "audit_status": "unavailable",
+                   "audit_entry_hash": None})
+    report = fr.build_report_html(result)
+    assert "no verified audit reference" in report
+    assert "(tamper-evident audit log)" not in report
+
+
 def test_real_report_content():
     h = fr.build_report_html(_res(0.10, "AUTO_REAL"))
     assert "no significant indication" in h

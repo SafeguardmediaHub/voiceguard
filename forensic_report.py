@@ -92,11 +92,16 @@ def build_report_html(result, report_id=None, analyst="", operator="", exhibit="
     score = float(result.get("score", 0.0))
     band_key, band_phrase, conf_level = _band(score)
     verdict = result.get("verdict", "")
-    audit_id = result.get("audit_id", "")
+    audit_id = result.get("audit_id") or ""
     sha = result.get("sha256", "")
+    bundle_digest = result.get("bundle_sha256") or "not recorded"
+    audit_state = result.get("audit_status") or "legacy result: unknown"
+    audit_entry_hash = result.get("audit_entry_hash") or "not recorded"
     report_id = report_id or audit_id or "UNASSIGNED"
-    date = datetime.date.today().isoformat()
-    model_version = result.get("model_version", "V9")
+    date = result.get("analysis_timestamp") or datetime.date.today().isoformat()
+    audit_reference = ("tamper-evident local audit log" if audit_state == "recorded" and audit_id
+                       else "no verified audit reference")
+    model_version = result.get("bundle_version") or result.get("model_version", "V9")
     filename = html.escape(exhibit or os.path.basename(result.get("_source", "")) or "—")
 
     band_rows = "\n".join(
@@ -129,10 +134,12 @@ def build_report_html(result, report_id=None, analyst="", operator="", exhibit="
 <h2>1. Report Identification</h2>
 <table class="kv">
   <tr><td>Report ID</td><td>{html.escape(report_id)}</td></tr>
-  <tr><td>Date of Analysis</td><td>{date}</td></tr>
+  <tr><td>Date of Analysis</td><td>{html.escape(str(date))}</td></tr>
   <tr><td>Prepared By</td><td>{html.escape(analyst or operator or '—')}</td></tr>
   <tr><td>Audio File Reference</td><td>{filename}</td></tr>
   <tr><td>Audio Intake Hash (SHA-256)</td><td><code>{html.escape(sha)}</code></td></tr>
+  <tr><td>Model Bundle Hash (SHA-256)</td><td><code>{html.escape(str(bundle_digest))}</code></td></tr>
+  <tr><td>Audit Status</td><td>{html.escape(str(audit_state))}</td></tr>
   <tr><td>Audit Trail Reference</td><td><code>{html.escape(audit_id)}</code></td></tr>
 </table>
 
@@ -186,13 +193,15 @@ this analysis. Not required for interpreting the plain-language result above.</p
   <tr><td>Model / bundle version</td><td>{html.escape(str(model_version))} — see model registry (bundle_registry.py)</td></tr>
   <tr><td>Underlying numeric score</td><td>{score:.4f} (0.00–1.00) → verdict {html.escape(verdict)}</td></tr>
   <tr><td>Audio intake hash</td><td><code>{html.escape(sha)}</code></td></tr>
-  <tr><td>Audit log reference</td><td><code>{html.escape(audit_id)}</code> (tamper-evident audit log)</td></tr>
-  <tr><td>Determinism</td><td>Confirmed — the same file produces the same score on repeated analysis.</td></tr>
+  <tr><td>Model bundle hash</td><td><code>{html.escape(str(bundle_digest))}</code></td></tr>
+  <tr><td>Audit entry hash</td><td><code>{html.escape(str(audit_entry_hash))}</code></td></tr>
+  <tr><td>Audit log reference</td><td><code>{html.escape(audit_id)}</code> ({audit_reference})</td></tr>
+  <tr><td>Determinism</td><td>Not established by this report; repeatability requires controlled validation.</td></tr>
 </table>
 
 <h2>9. Analyst / Reviewer Sign-Off</h2>
 <table><tr><th>Analyst Name</th><th>Date</th></tr>
-<tr><td style="height:2.2rem">{html.escape(analyst or '')}</td><td>{date if analyst else ''}</td></tr></table>
+<tr><td style="height:2.2rem">{html.escape(analyst or '')}</td><td>{html.escape(str(date)) if analyst else ''}</td></tr></table>
 
 </body></html>"""
 

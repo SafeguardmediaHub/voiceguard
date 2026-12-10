@@ -7,12 +7,16 @@ survive container recreation, but they never mutate the frozen drift baseline.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+from worker_identity import WORKER_ID
 
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
@@ -46,20 +50,28 @@ def _connect():
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
 _initialized = set()
+_schema_lock = threading.Lock()
 
 
 def init_db():
     path = _db_path()
     if path in _initialized:
         return
+    with _schema_lock:
+        if path in _initialized:
+            return
+        _init_db_once(path)
+
+
+def _init_db_once(path):
     conn = _connect()
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS evaluation_batches (
                 batch_id TEXT PRIMARY KEY,
@@ -86,7 +98,12 @@ def init_db():
                 started_at TEXT,
                 finished_at TEXT,
                 result_json TEXT,
-                error TEXT
+                error TEXT,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                worker_pid INTEGER,
+                worker_id TEXT,
+                heartbeat_at TEXT
             )""")
         # The first dashboard release already created this table in production.
         # Keep upgrades additive so deploying the dashboard never discards past
@@ -98,6 +115,25 @@ def init_db():
             conn.execute("ALTER TABLE evaluation_samples ADD COLUMN curation_note TEXT NOT NULL DEFAULT ''")
         if "dataset_split" not in columns:
             conn.execute("ALTER TABLE evaluation_samples ADD COLUMN dataset_split TEXT")
+        if "size_bytes" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0")
+        if "attempts" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "worker_pid" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN worker_pid INTEGER")
+        if "worker_id" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN worker_id TEXT")
+        if "heartbeat_at" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN heartbeat_at TEXT")
+        if "cpu_reserved_seconds" not in columns:
+            conn.execute("ALTER TABLE evaluation_samples ADD COLUMN cpu_reserved_seconds REAL NOT NULL DEFAULT 0")
+        for row in conn.execute("SELECT sample_id, stored_path FROM evaluation_samples WHERE size_bytes=0"):
+            try:
+                size = os.path.getsize(row["stored_path"])
+            except OSError:
+                continue
+            conn.execute("UPDATE evaluation_samples SET size_bytes=? WHERE sample_id=?",
+                         (size, row["sample_id"]))
         conn.execute("""
             CREATE TABLE IF NOT EXISTS training_dataset_revisions (
                 revision_id TEXT PRIMARY KEY,
@@ -125,10 +161,44 @@ def init_db():
                      "ON evaluation_samples(batch_id, created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dataset_samples_revision "
                      "ON training_dataset_samples(revision_id, dataset_split)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS evaluation_run_events (
+            event_id INTEGER PRIMARY KEY,
+            key_id TEXT NOT NULL,
+            at REAL NOT NULL,
+            samples INTEGER NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_runs_key_at ON evaluation_run_events(key_id, at)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS evaluation_cpu_usage (
+            sample_id TEXT NOT NULL, attempt INTEGER NOT NULL, key_id TEXT NOT NULL,
+            at REAL NOT NULL, cpu_seconds REAL NOT NULL,
+            PRIMARY KEY (sample_id, attempt)
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_cpu_key_at ON evaluation_cpu_usage(key_id, at)")
         conn.commit()
     finally:
         conn.close()
     _initialized.add(path)
+
+
+class EvaluationLimitExceeded(ValueError):
+    """An admin resource cap denied an operation."""
+
+
+def _positive_limit(name, default):
+    value = int(os.environ.get(name, default))
+    if value < 1:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+def _cpu_limits():
+    # Each active attempt reserves its worst-case 2-CPU, 1800-second wall cap.
+    reservation = 2 * _positive_limit("VOICEGUARD_MAX_EVAL_WALL_SECONDS", 1800)
+    key_limit = _positive_limit("VOICEGUARD_EVAL_CPU_SECONDS_PER_KEY_DAY", 14400)
+    global_limit = _positive_limit("VOICEGUARD_EVAL_CPU_SECONDS_GLOBAL_DAY", 72000)
+    if min(key_limit, global_limit) < reservation:
+        raise ValueError("evaluation CPU budgets must cover one attempt")
+    return reservation, key_limit, global_limit
 
 
 def _clean_source(source):
@@ -158,8 +228,15 @@ def create_batch(owner_key_id, name, source, label, notes=""):
         raise ValueError("label must be 0 (real) or 1 (fake)")
     notes = (notes or "").strip()[:2000]
     batch_id = "eb_" + secrets.token_hex(8)
+    active_limit = _positive_limit("VOICEGUARD_MAX_EVAL_ACTIVE_BATCHES_PER_KEY", 10)
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute(
+            "SELECT COUNT(*) FROM evaluation_batches WHERE owner_key_id=? AND status='uploading'",
+            (owner_key_id,)).fetchone()[0]
+        if active >= active_limit:
+            raise EvaluationLimitExceeded("active evaluation batch limit exceeded")
         existing = conn.execute(
             "SELECT label FROM evaluation_batches WHERE source=? LIMIT 1", (source,)).fetchone()
         if existing is not None and existing["label"] != label:
@@ -215,22 +292,53 @@ def add_upload(batch_id, filename, fileobj, max_bytes):
         if written == 0:
             raise ValueError("empty upload")
         sha256 = digest.hexdigest()
+        sample_limit = _positive_limit("VOICEGUARD_MAX_EVAL_SAMPLES_PER_BATCH", 500)
+        key_bytes_limit = _positive_limit("VOICEGUARD_EVAL_RETAINED_MB_PER_KEY", 256) * 1024 * 1024
+        global_bytes_limit = _positive_limit("VOICEGUARD_EVAL_RETAINED_MB_GLOBAL", 1024) * 1024 * 1024
         conn = _connect()
+        moved = False
         try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            current_batch = conn.execute(
+                "SELECT owner_key_id, status FROM evaluation_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            if current_batch is None:
+                raise KeyError("batch not found")
+            if current_batch["status"] != "uploading":
+                raise ValueError("batch is no longer accepting uploads")
             duplicate = conn.execute(
                 "SELECT sample_id, batch_id FROM evaluation_samples WHERE sha256=?", (sha256,)).fetchone()
             if duplicate is not None:
+                conn.execute("ROLLBACK")
                 return {"status": "duplicate", "sample_id": duplicate["sample_id"],
                         "existing_batch_id": duplicate["batch_id"], "sha256": sha256}
-            os.replace(tmp, dest)
+            count = conn.execute("SELECT COUNT(*) FROM evaluation_samples WHERE batch_id=?",
+                                 (batch_id,)).fetchone()[0]
+            if count >= sample_limit:
+                raise EvaluationLimitExceeded("evaluation batch sample limit exceeded")
+            total_bytes = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM evaluation_samples").fetchone()[0]
+            key_bytes = conn.execute("""SELECT COALESCE(SUM(s.size_bytes), 0)
+                FROM evaluation_samples s JOIN evaluation_batches b ON b.batch_id=s.batch_id
+                WHERE b.owner_key_id=?""", (current_batch["owner_key_id"],)).fetchone()[0]
+            if key_bytes + written > key_bytes_limit:
+                raise EvaluationLimitExceeded("admin key retained-audio limit exceeded")
+            if total_bytes + written > global_bytes_limit:
+                raise EvaluationLimitExceeded("service retained-audio limit exceeded")
             conn.execute("""
                 INSERT INTO evaluation_samples
-                (sample_id, batch_id, original_name, stored_path, sha256, status, created_at)
-                VALUES (?,?,?,?,?,?,?)
-            """, (sample_id, batch_id, original_name, str(dest), sha256, "uploaded", _now()))
+                (sample_id, batch_id, original_name, stored_path, sha256, status, created_at, size_bytes)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (sample_id, batch_id, original_name, str(dest), sha256, "uploaded", _now(), written))
+            os.replace(tmp, dest)
+            moved = True
             conn.commit()
             return {"status": "uploaded", "sample_id": sample_id, "sha256": sha256,
                     "original_name": original_name}
+        except Exception:
+            conn.rollback()
+            if moved:
+                dest.unlink(missing_ok=True)
+            raise
         finally:
             conn.close()
     finally:
@@ -238,10 +346,15 @@ def add_upload(batch_id, filename, fileobj, max_bytes):
             tmp.unlink(missing_ok=True)
 
 
-def start_batch(batch_id, owner_key_id=None):
+def start_batch(batch_id, owner_key_id=None, actor_key_id=None):
     init_db()
+    queued_limit = _positive_limit("VOICEGUARD_MAX_EVAL_QUEUED_SAMPLES", 500)
+    day_limit = _positive_limit("VOICEGUARD_EVAL_SAMPLES_PER_KEY_DAY", 1000)
+    now = time.time()
     conn = _connect()
     try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
         batch = conn.execute("SELECT * FROM evaluation_batches WHERE batch_id=?", (batch_id,)).fetchone()
         if batch is None:
             raise KeyError("batch not found")
@@ -252,11 +365,27 @@ def start_batch(batch_id, owner_key_id=None):
         count = conn.execute("SELECT COUNT(*) AS n FROM evaluation_samples WHERE batch_id=?", (batch_id,)).fetchone()["n"]
         if count == 0:
             raise ValueError("upload at least one audio file before starting evaluation")
+        active = conn.execute(
+            "SELECT COUNT(*) FROM evaluation_samples WHERE status IN ('queued','running')").fetchone()[0]
+        if active + count > queued_limit:
+            raise EvaluationLimitExceeded("evaluation queue capacity exceeded")
+        conn.execute("DELETE FROM evaluation_run_events WHERE at <= ?", (now - 86400,))
+        actor = actor_key_id or batch["owner_key_id"]
+        used = conn.execute(
+            "SELECT COALESCE(SUM(samples), 0) FROM evaluation_run_events WHERE key_id=? AND at>?",
+            (actor, now - 86400)).fetchone()[0]
+        if used + count > day_limit:
+            raise EvaluationLimitExceeded("daily evaluation sample budget exceeded")
+        conn.execute("INSERT INTO evaluation_run_events(key_id, at, samples) VALUES (?,?,?)",
+                     (actor, now, count))
         conn.execute("UPDATE evaluation_samples SET status='queued', started_at=NULL, finished_at=NULL, result_json=NULL, error=NULL "
                      "WHERE batch_id=?", (batch_id,))
         conn.execute("UPDATE evaluation_batches SET status='queued', started_at=NULL, finished_at=NULL, error=NULL "
                      "WHERE batch_id=?", (batch_id,))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
     return get_batch(batch_id, include_samples=True)
@@ -265,22 +394,42 @@ def start_batch(batch_id, owner_key_id=None):
 def claim_next_sample():
     """Claim an evaluation item atomically. Customer jobs retain worker priority."""
     init_db()
+    reservation, key_limit, global_limit = _cpu_limits()
     conn = _connect()
     try:
         conn.isolation_level = None
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("""
-            SELECT s.sample_id FROM evaluation_samples s
+        now_epoch = time.time()
+        conn.execute("DELETE FROM evaluation_cpu_usage WHERE at <= ?", (now_epoch - 86400,))
+        used_global = conn.execute("SELECT COALESCE(SUM(cpu_seconds),0) FROM evaluation_cpu_usage").fetchone()[0]
+        pending_global = conn.execute("SELECT COALESCE(SUM(cpu_reserved_seconds),0) FROM evaluation_samples").fetchone()[0]
+        rows = conn.execute("""
+            SELECT s.sample_id, b.owner_key_id FROM evaluation_samples s
             JOIN evaluation_batches b ON b.batch_id=s.batch_id
             WHERE s.status='queued' AND b.status IN ('queued','running')
-            ORDER BY b.created_at, s.created_at LIMIT 1
-        """).fetchone()
+            ORDER BY b.created_at, s.created_at
+        """).fetchall()
+        row = None
+        if used_global + pending_global + reservation <= global_limit:
+            for candidate in rows:
+                key_id = candidate["owner_key_id"]
+                used_key = conn.execute(
+                    "SELECT COALESCE(SUM(cpu_seconds),0) FROM evaluation_cpu_usage WHERE key_id=?",
+                    (key_id,)).fetchone()[0]
+                pending_key = conn.execute("""SELECT COALESCE(SUM(s.cpu_reserved_seconds),0)
+                    FROM evaluation_samples s JOIN evaluation_batches b ON b.batch_id=s.batch_id
+                    WHERE b.owner_key_id=?""", (key_id,)).fetchone()[0]
+                if used_key + pending_key + reservation <= key_limit:
+                    row = candidate
+                    break
         if row is None:
             conn.execute("COMMIT")
             return None
         sample_id = row["sample_id"]
         now = _now()
-        conn.execute("UPDATE evaluation_samples SET status='running', started_at=? WHERE sample_id=?", (now, sample_id))
+        conn.execute("UPDATE evaluation_samples SET status='running', started_at=?, attempts=attempts+1, "
+                     "worker_pid=?, worker_id=?, heartbeat_at=NULL, cpu_reserved_seconds=? WHERE sample_id=?",
+                     (now, os.getpid(), WORKER_ID, reservation, sample_id))
         conn.execute("UPDATE evaluation_batches SET status='running', started_at=COALESCE(started_at, ?) "
                      "WHERE batch_id=(SELECT batch_id FROM evaluation_samples WHERE sample_id=?)", (now, sample_id))
         conn.execute("COMMIT")
@@ -295,13 +444,58 @@ def claim_next_sample():
         conn.close()
 
 
-def _finish_sample(sample_id, result=None, error=None):
+def _settle_eval_cpu(conn, row, measured=None):
+    reserved = row["cpu_reserved_seconds"]
+    if reserved <= 0:
+        return
+    seconds = reserved if measured is None else measured
+    conn.execute("""INSERT OR IGNORE INTO evaluation_cpu_usage
+        (sample_id, attempt, key_id, at, cpu_seconds)
+        SELECT ?, ?, owner_key_id, ?, ? FROM evaluation_batches WHERE batch_id=?""",
+        (row["sample_id"], row["attempts"], time.time(), seconds, row["batch_id"]))
+    conn.execute("UPDATE evaluation_samples SET cpu_reserved_seconds=0 WHERE sample_id=?",
+                 (row["sample_id"],))
+
+
+def record_cpu_usage(sample_id, expected_attempts, cpu_seconds):
+    """Replace the active reservation with measured worker CPU time."""
+    seconds = float(cpu_seconds)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("evaluation CPU duration must be finite and nonnegative")
+    init_db()
     conn = _connect()
     try:
-        row = conn.execute("SELECT batch_id FROM evaluation_samples WHERE sample_id=?", (sample_id,)).fetchone()
-        if row is None:
-            return
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT sample_id, batch_id, attempts, cpu_reserved_seconds "
+                           "FROM evaluation_samples WHERE sample_id=? AND status='running' AND attempts=?",
+                           (sample_id, expected_attempts)).fetchone()
+        if row is None or row["cpu_reserved_seconds"] <= 0:
+            conn.rollback()
+            return False
+        _settle_eval_cpu(conn, row, measured=seconds)
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _finish_sample(sample_id, result=None, error=None, expected_attempts=None):
+    conn = _connect()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT sample_id, batch_id, status, attempts, cpu_reserved_seconds FROM evaluation_samples WHERE sample_id=?",
+                           (sample_id,)).fetchone()
+        if row is None or row["status"] != "running" or (
+                expected_attempts is not None and row["attempts"] != expected_attempts):
+            conn.rollback()
+            return False
         status = "done" if error is None else "error"
+        _settle_eval_cpu(conn, row)
         conn.execute("UPDATE evaluation_samples SET status=?, result_json=?, error=?, finished_at=? WHERE sample_id=?",
                      (status, json.dumps(result) if result is not None else None, str(error) if error else None,
                       _now(), sample_id))
@@ -314,16 +508,41 @@ def _finish_sample(sample_id, result=None, error=None):
             conn.execute("UPDATE evaluation_batches SET status=?, finished_at=? WHERE batch_id=?",
                          ("complete" if n_errors == 0 else "complete_with_errors", _now(), batch_id))
         conn.commit()
+        return True
     finally:
         conn.close()
 
 
-def complete_sample(sample_id, result):
-    _finish_sample(sample_id, result=result)
+def complete_sample(sample_id, result, expected_attempts=None):
+    return _finish_sample(sample_id, result=result, expected_attempts=expected_attempts)
 
 
-def fail_sample(sample_id, error):
-    _finish_sample(sample_id, error=error)
+def fail_sample(sample_id, error, expected_attempts=None):
+    return _finish_sample(sample_id, error=error, expected_attempts=expected_attempts)
+
+
+def heartbeat_sample(sample_id, expected_attempts):
+    init_db()
+    conn = _connect()
+    try:
+        cur = conn.execute("UPDATE evaluation_samples SET heartbeat_at=? WHERE sample_id=? "
+                           "AND status='running' AND attempts=? AND worker_id=?",
+                           (_now(), sample_id, expected_attempts, WORKER_ID))
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
+def running_for_worker(worker_id):
+    init_db()
+    conn = _connect()
+    try:
+        return [dict(row) for row in conn.execute(
+            "SELECT sample_id, started_at, attempts FROM evaluation_samples "
+            "WHERE status='running' AND worker_id=?", (worker_id,))]
+    finally:
+        conn.close()
 
 
 def _result_summary(result):
@@ -745,6 +964,15 @@ def dataset_archive_entries(revision_id):
             FROM training_dataset_samples WHERE revision_id=?
             ORDER BY dataset_split, source, original_name
         """, (revision_id,)).fetchall()
+        max_bytes = _positive_limit("VOICEGUARD_MAX_EVAL_ARCHIVE_MB", 256) * 1024 * 1024
+        total_bytes = 0
+        for row in rows:
+            try:
+                total_bytes += os.path.getsize(row["stored_path"])
+            except OSError:
+                continue
+            if total_bytes > max_bytes:
+                raise EvaluationLimitExceeded("evaluation archive size limit exceeded")
         return revision, [dict(row) for row in rows]
     finally:
         conn.close()
@@ -1000,16 +1228,42 @@ def weak_spots():
     return {"channels": sorted(channels, key=lambda c: (c != "clean", c)), "rows": ordered}
 
 
-def requeue_stale(older_than_seconds=1800):
+def requeue_stale(older_than_seconds=None, worker_id=None):
     """Recover an evaluation item left running by a worker/container crash."""
     from datetime import timedelta
+    if older_than_seconds is None:
+        older_than_seconds = max(1800, _positive_limit("VOICEGUARD_MAX_EVAL_WALL_SECONDS", 1800) + 60)
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
     init_db()
+    max_attempts = _positive_limit("VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS", 2)
+    owner_filter = " AND worker_id=?" if worker_id is not None else ""
+    params = (cutoff, max_attempts) + ((worker_id,) if worker_id is not None else ())
     conn = _connect()
     try:
-        cur = conn.execute("UPDATE evaluation_samples SET status='queued', started_at=NULL "
-                           "WHERE status='running' AND started_at < ?", (cutoff,))
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        for stale in conn.execute(
+                "SELECT sample_id, batch_id, attempts, cpu_reserved_seconds FROM evaluation_samples "
+                "WHERE status='running' AND COALESCE(heartbeat_at, started_at) < ?" + owner_filter,
+                (cutoff,) + ((worker_id,) if worker_id is not None else ())):
+            _settle_eval_cpu(conn, stale)
+        exhausted_batches = {row["batch_id"] for row in conn.execute(
+            "SELECT batch_id FROM evaluation_samples WHERE status='running' "
+            "AND COALESCE(heartbeat_at, started_at) < ? AND attempts>=?" + owner_filter, params)}
+        conn.execute("UPDATE evaluation_samples SET status='error', error='worker retry limit exceeded', "
+                     "finished_at=? WHERE status='running' AND COALESCE(heartbeat_at, started_at) < ? "
+                     "AND attempts>=?" + owner_filter, (_now(),) + params)
+        cur = conn.execute("UPDATE evaluation_samples SET status='queued', started_at=NULL, "
+                           "heartbeat_at=NULL, worker_pid=NULL, worker_id=NULL WHERE status='running' "
+                           "AND COALESCE(heartbeat_at, started_at) < ? AND attempts<?" + owner_filter,
+                           params)
+        for batch_id in exhausted_batches:
+            conn.execute("UPDATE evaluation_batches SET status='complete_with_errors', finished_at=? "
+                         "WHERE batch_id=? AND NOT EXISTS (SELECT 1 FROM evaluation_samples "
+                         "WHERE batch_id=? AND status IN ('uploaded','queued','running'))",
+                         (_now(), batch_id, batch_id))
         conn.commit()
-        return cur.rowcount
+        requeued = cur.rowcount
     finally:
         conn.close()
+    return requeued

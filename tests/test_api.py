@@ -119,9 +119,13 @@ def test_detect_async_e2e(client, auth_key):
     assert abs(j["result"]["score"] - GOLDEN_FAKE["score"]) < SCORE_TOL
 
 
-def test_drift_requires_key(client, auth_key):
-    assert client.get("/drift").status_code == 401
-    assert client.get("/drift", headers=_hdr(auth_key)).status_code == 200
+@pytest.mark.parametrize("path", ["/drift", "/drift/latest", "/drift/history", "/drift/baseline"])
+def test_drift_requires_operator_scope(client, auth_key, admin_key, path):
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=_hdr(auth_key)).status_code == 403
+    assert client.get(path, headers=_hdr(admin_key)).status_code in (200, 404)
+    if path == "/drift":
+        assert "output_dir" not in client.get(path, headers=_hdr(admin_key)).json()
 
 
 @pytest.mark.parametrize("path", ["/admin%2Fevaluations", "/admin%2fevaluations",

@@ -3,7 +3,7 @@
 A *bundle* is the atomic deployable unit — the 7 co-calibrated V9 artifacts
 plus a bundle.json manifest. See docs/superpowers/specs/2026-07-07-model-flow-hub-design.md.
 """
-import os, sys, json, shutil, argparse
+import os, sys, json, shutil, argparse, hashlib, re
 from datetime import datetime, timezone
 
 from governance import sha256_file, sha256_bytes, canonical_json
@@ -12,6 +12,7 @@ import remote_store
 STORE_DIR      = os.environ.get("VOICEGUARD_MODEL_STORE", "model_store")
 REGISTRY_FILE  = "registry.jsonl"     # under STORE_DIR
 ACTIVE_FILE    = "ACTIVE.json"        # under STORE_DIR
+APPROVED_FILE  = "APPROVED.json"      # source-controlled release approval, never from Spaces
 
 BUNDLE_FILES = {
     "aasist.pt", "wav2vec.pt", "rawnet.pt",
@@ -35,6 +36,14 @@ _GENERIC_ACTORS = {"", "cli", "unknown", "none", "n/a", "na", "admin", "root", "
 
 class BundleError(Exception):
     pass
+
+
+def _safe_version(value):
+    if (not isinstance(value, str) or
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value) or
+            ".." in value):
+        raise BundleError("invalid model bundle version")
+    return value
 
 
 def _require_named_actor(actor):
@@ -91,6 +100,32 @@ def validate_bundle(bundle_dir):
         if actual != recorded[name]["sha256"]:
             raise BundleError(f"sha256 mismatch for {name} "
                               f"(disk {actual[:12]} != manifest {recorded[name]['sha256'][:12]})")
+
+
+def verify_approved_bundle(bundle_dir, store_dir=STORE_DIR):
+    """Require a digest approved outside the remote model artifact store.
+
+    APPROVED.json is reviewed with application source. The remote bundle may
+    supply its own file hashes, but cannot change this expected manifest digest.
+    The caller must also run validate_bundle to check every artifact against the
+    approved manifest. Fail closed when approval is missing or malformed.
+    """
+    approval_path = os.path.join(store_dir, APPROVED_FILE)
+    try:
+        with open(approval_path, encoding="utf-8") as stream:
+            approval = json.load(stream)
+        version = approval["version"]
+        expected = approval["bundle_sha256"]
+        if (not isinstance(version, str) or not version or
+                not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+            raise ValueError("invalid approved bundle fields")
+        with open(os.path.join(bundle_dir, "bundle.json"), "rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if read_manifest(bundle_dir).get("version") != version or actual != expected:
+            raise BundleError("model bundle does not match the source-approved digest")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise BundleError("source-approved model bundle is missing or invalid") from exc
+    validate_bundle(bundle_dir)
 
 
 class Registry:
@@ -281,6 +316,8 @@ class Registry:
         manifest, register it locally (correct local dir), and — when it is the remote-active
         version — write ACTIVE.json verbatim so the tamper-evident chain still verifies.
         Fails closed: a sha256 mismatch raises BundleError and never activates the bundle."""
+        if version is not None:
+            _safe_version(version)
         if client is None:
             client = remote_store.make_client()
         bucket, prefix = remote_store.bucket_prefix()
@@ -291,6 +328,7 @@ class Registry:
             if remote_active is None:
                 raise BundleError("remote store has no active pointer (ACTIVE.json); pass a version")
             version = remote_active
+        _safe_version(version)
 
         bundle_dir = os.path.join(self.store_dir, version)
         os.makedirs(bundle_dir, exist_ok=True)
@@ -298,6 +336,10 @@ class Registry:
             remote_store.download_file(client, bucket, f"{prefix}/bundles/{version}/{name}",
                                        os.path.join(bundle_dir, name))
         validate_bundle(bundle_dir)                        # raises BundleError on sha256 mismatch
+        if read_manifest(bundle_dir).get("version") != version:
+            raise BundleError("downloaded bundle version differs from requested version")
+        if os.environ.get("VOICEGUARD_REQUIRE_APPROVED_BUNDLE") == "1":
+            verify_approved_bundle(bundle_dir, self.store_dir)
 
         if self.get_bundle(version) is None:
             self.register_bundle(bundle_dir)               # local entry with correct local dir
@@ -535,7 +577,7 @@ _V9_SOURCE = {
 
 
 def migrate_v9(store_dir=STORE_DIR):
-    import torch
+    from safe_model_load import load_checkpoint
     bundle_dir = os.path.join(store_dir, "v9")
     os.makedirs(bundle_dir, exist_ok=True)
     for dst, src in _V9_SOURCE.items():
@@ -545,7 +587,7 @@ def migrate_v9(store_dir=STORE_DIR):
 
     with open("models/thresholds_v9.json") as f:
         thresholds = json.load(f)
-    lcnn_ck = torch.load("models/lcnn_screener_v9.pt", map_location="cpu", weights_only=False)
+    lcnn_ck = load_checkpoint("models/lcnn_screener_v9.pt")
     cascade = {
         "low_thresh":  float(lcnn_ck["cascade_thresholds"]["low_thresh"]),
         "high_thresh": float(lcnn_ck["cascade_thresholds"]["high_thresh"]),

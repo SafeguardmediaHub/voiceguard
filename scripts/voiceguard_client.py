@@ -38,7 +38,7 @@ class VoiceGuardClient:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def submit(self, path, max_retries=3):
-        """Upload one audio file. Returns the job_id. Honours 429 Retry-After."""
+        """Upload one audio file. Returns the job_id. Honours 429/503 Retry-After."""
         size_mib = os.path.getsize(path) / (1024 * 1024)
         if size_mib > MAX_UPLOAD_MB:
             # Fail here rather than burning an upload the server will 413 anyway.
@@ -55,12 +55,11 @@ class VoiceGuardClient:
                     verify=self.verify,
                     timeout=self.timeout,
                 )
-            if resp.status_code == 429:
-                # The server's rate limiter also flags probing-shaped traffic; backing
-                # off as instructed is what keeps a client out of that heuristic.
+            if resp.status_code in (429, 503):
+                # Per-key quotas and service queue capacity both advise when to retry.
                 delay = float(resp.headers.get("Retry-After", 5))
                 if attempt == max_retries - 1:
-                    raise VoiceGuardError(f"rate limited after {max_retries} attempts")
+                    raise VoiceGuardError(f"admission rejected after {max_retries} attempts ({resp.status_code})")
                 time.sleep(delay)
                 continue
             if resp.status_code != 202:

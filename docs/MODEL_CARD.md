@@ -1,4 +1,4 @@
-# VoiceGuard Model Card — bundle `v9h`
+# VoiceGuard Model Card — bundle `v9i`
 
 *Phase 8 documentation. This card describes the model that ships in the active bundle. It follows
 the standard model-card structure (details · intended use · data · evaluation · limitations ·
@@ -7,7 +7,10 @@ ethics · maintenance).*
 ---
 
 ## 1. Model details
-- **Name / version:** VoiceGuard cascade detector, active bundle **`v9h`** (derived from V9).
+- **Name / version:** VoiceGuard cascade detector, active bundle **`v9i`** (promoted 2026-09-28,
+  health gate passed). `v9i` is a **threshold-only** derivative of `v9h`: all six model artifacts
+  (LCNN, AASIST, Wav2Vec2, RawNet3, XGBoost, calibration) are byte-identical to `v9h`; only
+  `thresholds.json` differs. Every score `v9i` produces is therefore the score `v9h` produced.
 - **Type:** Audio deepfake / synthetic-speech detector. Input: an audio file; output: a calibrated
   probability of synthesis `[0,1]`, a plain-language verdict, and a forensic explainability payload.
 - **Architecture — two-stage cascade** (applied per 4 s chunk):
@@ -15,13 +18,16 @@ ethics · maintenance).*
     `p ≥ CASCADE_HIGH`) resolve here (fast, CPU).
   - **Stage 2 — 3-model ensemble** on uncertain chunks: **AASIST + Wav2Vec2 + RawNet3 → XGBoost
     fusion → logistic (Platt) calibration.** Chunk scores are aggregated with confidence-weighting.
-- **Cascade thresholds (v9h):** `CASCADE_LOW = 0.10`, `CASCADE_HIGH = 0.80`.
-- **Verdict thresholds:** `auto_fake ≥ 0.85`, `likely_fake ≥ 0.55`, `to_review ≥ 0.30`, else `auto_real`.
+- **Cascade thresholds (v9i, unchanged from v9h):** `CASCADE_LOW = 0.10`, `CASCADE_HIGH = 0.80`.
+- **Verdict thresholds (v9i):** `auto_fake ≥ 0.85`, `likely_fake ≥ 0.55`, `review ≥ 0.45`,
+  `likely_real ≥ 0.30`, else `auto_real`. Compared with `v9h` (`to_review ≥ 0.30`, no `likely_real`
+  band), scores in 0.30–0.45 now return `LIKELY_REAL` instead of `REVIEW`; `REVIEW` narrows to
+  0.45–0.55. The fake-side bands are unchanged.
 - **Determinism:** fully deterministic (eval mode, input-randomization off, CPU) — the same file
   produces the same score on repeat, which the golden regression (`tests/test_golden.py`) pins.
 
-### Sub-models in `v9h`
-| Model | Version in v9h | Role | Notes |
+### Sub-models in `v9i` (identical to `v9h`)
+| Model | Version | Role | Notes |
 |---|---|---|---|
 | LCNN screener | V9 | stage-1 gate | resolves confident chunks; `CASCADE_LOW` lowered 0.20→0.10 in v9h |
 | AASIST | **V8 architecture** (`aasist_v8.pt`) | ensemble | reverted from the V9 retrain, which had collapsed (see §7); V8 AASIST is discriminative |
@@ -55,6 +61,12 @@ is preserved via the model registry.
   the LCNN mel is per-sample standardized (scale-invariant).
 
 ## 4. Evaluation
+> **Scope:** the figures below were measured on **V9** or **`v9h`**, not re-measured on `v9i`.
+> Because `v9i` shares `v9h`'s weights, its *scores* are identical to `v9h`'s; only verdict-band
+> membership differs (0.30–0.45 is `LIKELY_REAL`, not `REVIEW`). Score-threshold metrics such as
+> "recall at ≥0.55" carry over unchanged; anything quoted as "flagged for review at ≥0.30" does
+> not. Re-measurement of the deployed bundle is REMEDIATION_PLAN H1 (`scripts/eval_bundle.py`).
+
 - **Bias-audit set** (599 entries, 7 languages): overall **EER 2.43%**, catch **99.2%**, FPR 5.4%.
   **Catch-rate parity PASS — zero violations across languages** (Yoruba 2% FPR, Igbo 4%, Pidgin 0%).
   Arabic FPR elevated (16%) — a *recording-quality* artifact, not language bias (see the Bias Audit

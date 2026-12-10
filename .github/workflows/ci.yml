@@ -75,6 +75,7 @@ jobs:
           rm -f model_store/registry.jsonl
           python bundle_registry.py pull --active
         env:
+          VOICEGUARD_REQUIRE_APPROVED_BUNDLE: "1"
           SPACES_KEY: ${{ secrets.SPACES_KEY }}
           SPACES_SECRET: ${{ secrets.SPACES_SECRET }}
           SPACES_ENDPOINT: ${{ secrets.SPACES_ENDPOINT }}
@@ -118,7 +119,7 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      # The active v9h bundle is intentionally baked into the image.  Pull it
+      # The active bundle (currently v9i) is intentionally baked into the image.  Pull it
       # fresh here rather than relying on a workstation-only model directory.
       - name: Install bundle downloader
         run: python -m pip install --disable-pip-version-check --upgrade numpy boto3
@@ -132,6 +133,8 @@ jobs:
           ACTIVE_VERSION=$(python -c "import json; print(json.load(open('model_store/ACTIVE.json'))[-1]['version'])")
           echo "!model_store/${ACTIVE_VERSION}/" >> .dockerignore
           echo "!model_store/${ACTIVE_VERSION}/**" >> .dockerignore
+        env:
+          VOICEGUARD_REQUIRE_APPROVED_BUNDLE: "1"
 
       - uses: docker/setup-buildx-action@v3
       - name: Log in to DigitalOcean Container Registry
@@ -140,6 +143,17 @@ jobs:
           registry: registry.digitalocean.com
           username: ${{ secrets.DOCR_TOKEN }}
           password: ${{ secrets.DOCR_TOKEN }}
+      - name: Build and push isolated media parser image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.media-parser
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/voiceguard-parser:${{ env.IMAGE_TAG }}
+            ${{ env.REGISTRY }}/voiceguard-parser:latest
+          cache-from: type=gha,scope=voiceguard-parser-production
+          cache-to: type=gha,mode=max,scope=voiceguard-parser-production
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
@@ -150,7 +164,7 @@ jobs:
             ${{ env.REGISTRY }}/voiceguard:latest
           # This persists Docker layers between GitHub runners.  A small code
           # change should reuse ffmpeg, Python packages, Hugging Face assets,
-          # and the unchanged v9h bundle instead of downloading them again.
+          # and the unchanged active bundle instead of downloading them again.
           cache-from: type=gha,scope=voiceguard-production
           cache-to: type=gha,mode=max,scope=voiceguard-production
 
@@ -164,11 +178,22 @@ jobs:
           printf '%s\n' "$DROPLET_KNOWN_HOSTS" > ~/.ssh/known_hosts
       - name: Deploy the exact image that passed CI
         run: |
+          COMPOSE_SHA256=$(sha256sum docker-compose.prod.yml | cut -d' ' -f1)
           ssh -i ~/.ssh/voiceguard_deploy -o IdentitiesOnly=yes root@"$DROPLET_HOST" \
-            "IMAGE='${REGISTRY}/voiceguard:${IMAGE_TAG}' bash -s" <<'REMOTE'
+            "IMAGE='${REGISTRY}/voiceguard:${IMAGE_TAG}' PARSER_IMAGE='${REGISTRY}/voiceguard-parser:${IMAGE_TAG}' COMPOSE_SHA256='${COMPOSE_SHA256}' bash -s" <<'REMOTE'
           set -euo pipefail
           cd /srv/voiceguard
+          ACTUAL_COMPOSE_SHA256=$(sha256sum docker-compose.prod.yml | cut -d' ' -f1)
+          if [ "$ACTUAL_COMPOSE_SHA256" != "$COMPOSE_SHA256" ]; then
+            echo "Production Compose differs from the reviewed release; stage its migration before deploying." >&2
+            exit 1
+          fi
           sed -i "s|^VOICEGUARD_IMAGE=.*|VOICEGUARD_IMAGE=${IMAGE}|" .env
+          if grep -q '^VOICEGUARD_PARSER_IMAGE=' .env; then
+            sed -i "s|^VOICEGUARD_PARSER_IMAGE=.*|VOICEGUARD_PARSER_IMAGE=${PARSER_IMAGE}|" .env
+          else
+            printf 'VOICEGUARD_PARSER_IMAGE=%s\n' "$PARSER_IMAGE" >> .env
+          fi
           docker compose -f docker-compose.prod.yml pull
           docker compose -f docker-compose.prod.yml up -d --force-recreate
           docker compose -f docker-compose.prod.yml ps

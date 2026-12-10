@@ -11,20 +11,33 @@ docs are also available live at **`/docs`** (Swagger UI).*
 - **Detection is asynchronous.** `POST /detect` **enqueues** a job and returns `202` immediately; a
   separate **worker process** runs the (heavy) inference. Clients **submit then poll**:
   `POST /detect` → `202 {job_id}` → poll `GET /jobs/{job_id}` until `status` is `done`/`error`.
-- **Two processes must run:** the API (`uvicorn api:app`) **and** the worker (`python worker.py`),
-  sharing the same env. Without the worker, jobs never leave `queued`.
+- **Two services must run:** the API and the supervised worker. The Docker `worker`
+  role runs `worker_supervisor.py`, which enforces job deadlines. A direct
+  `python worker.py` process is for local development and has no external deadline.
+  Both services share the job-state paths, while only the API receives the key store.
+  Without the worker, jobs never leave `queued`.
 - **Content:** requests are `multipart/form-data` (the audio file); responses are JSON.
 
 ## Authentication
 
-All detection and drift endpoints require an **API key** as a Bearer token:
+Detection endpoints require an **API key** as a Bearer token. Detailed drift
+endpoints additionally require `admin` or `drift:read` scope:
 ```
 Authorization: Bearer vg_XXXXXXXXXXXXXXXX
 ```
 - Keys are minted with `python auth.py create --client "<name>"` (prints the `vg_...` key **once**;
-  only a SHA-256 hash is stored). Revoke with `python auth.py revoke <key_id>`.
-- Missing/invalid key → **401**. Per-key rate limiting applies (configurable;
-  `VOICEGUARD_REQUEST_PROTECTION=0` disables it). Over the limit → **429** with `Retry-After`.
+  only a SHA-256 hash is stored). New keys expire after 90 days by default; configure
+  `VOICEGUARD_API_KEY_TTL_DAYS` or pass `--ttl-days`. Existing keys without an expiry
+  remain valid until assigned one with `set-expiry` or replaced with `rotate`.
+  Revoke with `python auth.py revoke <key_id>`.
+- Missing, invalid, expired or revoked key → **401**. Detection admission is enforced in the shared
+  SQLite jobs database before the upload body is parsed. Defaults are 30 requests
+  per rolling minute, 500 per rolling 24 hours, and 10 active jobs per key.
+  These limits persist across API worker restarts. An attempted upload counts
+  toward request quotas even if the upload fails. Per-key limits return **429**;
+  the service limit of 50 active jobs returns **503**. Both include `Retry-After`.
+  `VOICEGUARD_REQUEST_PROTECTION=0` disables only the additional in-memory
+  anomaly and burst checks; it does not disable shared admission.
 - Open (no key): `GET /` and `GET /ping`.
 
 ---
@@ -51,7 +64,7 @@ and other containers are rejected before decoding.
   { "job_id": "j_ab12…", "status": "queued", "status_url": "/jobs/j_ab12…" }
   ```
 - **Errors:** `400` no file or empty file · `413` file over 25 MiB (configurable) or multipart body over 26 MiB ·
-  `429` rate limited · `401` unauthorized.
+  `429` per-key quota or capacity reached · `503` service queue full · `401` unauthorized.
 ```bash
 curl -X POST http://localhost:7860/detect \
   -H "Authorization: Bearer $KEY" -F "file=@sample.mp3"
@@ -69,7 +82,7 @@ Poll a job. **Owner-only** — a key that didn't submit the job gets **404** (no
 ```
 
 ### `GET /drift`  🔒
-Composite drift + retrain state (for dashboards): `{ available, output_dir, baseline, latest,
+Operator-only composite drift + retrain state (for dashboards): `{ available, baseline, latest,
 history, alert_state, retrain }`. The `retrain` field is the continual-learning trigger state
 (`retrain_needed`, reasons, metrics snapshot). See also `GET /drift/latest`, `GET /drift/history?limit=N`,
 `GET /drift/baseline`.
@@ -86,8 +99,10 @@ history, alert_state, retrain }`. The `retrain` field is the continual-learning 
 | `pct`, `duration`, `chunks`, `codec`, `silence_ratio` | — | summary fields |
 | `lcnn`, `w2v`, `aasist`, `rawnet`, `ensemble` | float\|null | per-model mean % (null if not escalated) |
 | `cascade` | obj | `{stage1_chunks, stage2_chunks, resolution_pct, band}` |
-| `audit_id` | str | `aud_…` chain-of-custody id (also in the audit log) |
-| `sha256` | str | hash of the exact bytes analyzed |
+| `audit_status` | str | `recorded`, `unavailable`, or `not_requested`; only `recorded` has a verified local audit entry |
+| `audit_id`, `audit_entry_hash`, `audit_timestamp` | str\|null | local hash-chain receipt; null when audit storage failed or was not requested |
+| `sha256` | str | full SHA-256 digest of the submitted audio file; `sha256_short` is display-only |
+| `bundle_version`, `bundle_sha256`, `analysis_timestamp` | str\|null | active bundle identity and UTC result time; bundle digest is null for legacy unregistered models |
 | `explanation` | obj | prosody: `{observations[{title,detail,lean}], measurements, summary}` |
 | `segments`, `flagged_segments` | list | timestamped chunk verdicts (`start_sec/end_sec/score/verdict`) |
 | `heatmap` | obj\|null | Grad-CAM: `{target, chunk_range_sec, values, freq_hz, time_sec, png_base64}` |
@@ -96,12 +111,13 @@ history, alert_state, retrain }`. The `retrain` field is the continual-learning 
 | `watermark`, `metadata`, `c2pa`, `mic_signature` | obj | Phase-4 forensic signals (each `{available, findings, lean, summary, …}`) |
 | `model_version`, `timestamp`, `elapsed` | — | provenance |
 
-A completed `result` can be rendered into a court-ready report with `forensic_report.py`
+A completed `result` can be rendered into a review report with `forensic_report.py`
 (`--result <job.json>` or `--file <audio>`).
 
 ## Status codes
 `200` OK · `202` job accepted · `400` bad request (no file) · `401` unauthorized ·
-`404` job not found / not owner · `413` payload too large · `429` rate limited · `500` server error.
+`404` job not found / not owner · `413` payload too large · `429` per-key limit ·
+`503` service queue full · `500` server error.
 
 ## Notes
 - Detection latency lives in the **worker** (seconds; +~8 s on real-verdict clips when the adversarial

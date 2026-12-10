@@ -1,7 +1,11 @@
 .git
+.aws/
+.ssh/
 .gitignore
 __pycache__/
+**/__pycache__/
 *.py[cod]
+**/*.py[cod]
 .venv/
 venv/
 # Runtime state & secrets — MUST NOT enter the image (Dockerfile does `COPY . .`,
@@ -18,10 +22,43 @@ jobs_input/
 governance/
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
 # Dev artifacts with no runtime role.
 *.docx
+**/*.docx
 .pytest_cache/
+audit/
+stress_set/
+eval_out/
+retrain/out/
+exports/
+yt_audio/
+yt_chunks/
+DEEP-VOICE - Fake/
+chunks_real/
+chunks/
+*.tar.gz
+**/*.tar.gz
+*.ipynb
+**/*.ipynb
+**/*.zip
+**/*.rar
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.bak
+**/*.backup
+**/*.dump
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+**/auth_keys.json
+urls.txt
 voice_guard 0ffline/
 # weights & data. CI appends an exception for the version selected by the
 # remote ACTIVE pointer before building, so the image runs fully offline while
@@ -31,6 +68,7 @@ voice_guard 0ffline/
 models/
 model_store/*
 !model_store/ACTIVE.json
+!model_store/APPROVED.json
 !model_store/registry.jsonl
 !model_store/v9i
 !model_store/v9i/**

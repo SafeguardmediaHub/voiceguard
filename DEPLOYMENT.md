@@ -36,8 +36,10 @@ that is not in the image.
 ```
 
 `api` and `worker` are the **same image** with different entrypoint arguments.
-They communicate only through the shared `/data` volume (SQLite job queue in WAL
-mode + uploaded files), which is why this is one droplet and not a cluster.
+They communicate through the shared `/data/state` subtree (SQLite job queue in WAL
+mode + uploaded files). The worker cannot mount the API-key store or drift reports.
+Existing deployments must complete the [worker isolation migration](docs/WORKER-ISOLATION-MIGRATION.md)
+before using this Compose file.
 
 The ~387 MB `v9i` model bundle is **baked into the image**. Production therefore
 holds no DigitalOcean Spaces credentials at all — Spaces is a build-time source
@@ -45,7 +47,7 @@ of truth only.
 
 | Volume | Holds | Losing it means |
 |---|---|---|
-| `voiceguard_vg-data` | `jobs.db`, `evaluations.db`, `evaluations/`, `auth_keys.json`, `governance/audit_log.jsonl`, `drift/`, transient uploads | every client API key is revoked; audit chain of custody and evaluation history are lost |
+| `voiceguard_vg-data` | Root: `auth_keys.json`, `drift/`; `state/`: jobs and evaluation databases, audio, audit log | every client API key is revoked; audit chain of custody and evaluation history are lost |
 | `voiceguard_caddy-data` | Caddy's internal CA + issued certs | every backend that trusted the old root fails TLS verification until re-pinned |
 | `voiceguard_caddy-config` | Caddy autosave config | nothing important |
 
@@ -146,10 +148,14 @@ python bundle_registry.py active          # sanity: should print v9i
 SHA=$(git rev-parse --short HEAD)
 REG=registry.digitalocean.com/your-registry
 docker build -t $REG/voiceguard:$SHA -t $REG/voiceguard:latest .
+docker build -f deploy/Dockerfile.media-parser \
+  -t $REG/voiceguard-parser:$SHA -t $REG/voiceguard-parser:latest .
 
-# 3. Push both tags.
+# 3. Push both images and their tags.
 docker push $REG/voiceguard:$SHA
 docker push $REG/voiceguard:latest
+docker push $REG/voiceguard-parser:$SHA
+docker push $REG/voiceguard-parser:latest
 ```
 
 The build bakes the `facebook/wav2vec2-base` weights in as well and sets
@@ -163,6 +169,12 @@ separately from application code, so later builds are fast.
 ---
 
 ## 5. Configure and start the droplet
+
+Before the first rollout of the isolated worker and parser, follow
+[the state-migration and restore gate](docs/WORKER-ISOLATION-MIGRATION.md).
+The new Compose file requires both images and refuses an unmigrated legacy
+volume. CI refuses to deploy when the host Compose file differs from the
+reviewed release file.
 
 ### 5.1 Get the deploy files onto the droplet
 
@@ -190,6 +202,7 @@ Set exactly these:
 
 ```ini
 VOICEGUARD_IMAGE=registry.digitalocean.com/your-registry/voiceguard:<SHA>
+VOICEGUARD_PARSER_IMAGE=registry.digitalocean.com/your-registry/voiceguard-parser:<SAME_SHA>
 VG_BIND_IP=10.x.x.x            # the PRIVATE eth1 address from §3.1 — never 0.0.0.0
 VG_PORT=8443
 WORKERS=3
@@ -248,6 +261,17 @@ docker compose -f docker-compose.prod.yml exec api python auth.py list
 
 Store the plaintext in the backend's secret manager immediately.
 
+New keys expire after `VOICEGUARD_API_KEY_TTL_DAYS` (default 90). `auth.py list`
+shows the expiry and marks expired keys; old records without `expires_at` remain
+valid until explicitly migrated. To give an old key a deadline, use
+`python auth.py set-expiry <key_id> --ttl-days 90`. To replace a live key,
+use `python auth.py rotate <key_id> --overlap-minutes 60`; the command prints
+the replacement plaintext once, preserves account and scopes, and caps the old
+key's remaining lifetime. Use `--overlap-minutes 0` when an old key may be
+compromised. The replacement has a new key ID: jobs submitted with the old
+key remain readable only with that old key during overlap, so finish polling
+them before its cutoff. Neither command is run automatically during deploy.
+
 ---
 
 ## 7. Wire up the backend
@@ -299,13 +323,21 @@ curl -H "Authorization: Bearer $KEY" https://voiceguard.internal:8443/jobs/<job_
 ```
 
 `scripts/voiceguard_client.py` is a reference client that already handles polling,
-`429` + `Retry-After`, and pre-flight size rejection. The backend must enforce the
+`429`/`503` + `Retry-After`, and pre-flight size rejection. The backend must enforce the
 25 MiB file cap on its side too. The API copies each file in bounded reads and rejects it after
 25 MiB; both the API and Caddy cap the full multipart request at 26 MiB, leaving
 1 MiB for framing. The API limit also applies when a tunnel connects directly to it.
 The worker rejects audio longer than 15 minutes before model inference. Its FFmpeg
 output cap enforces this even if duration metadata is absent or inaccurate; the
 job ends with `status: "error"` rather than returning a verdict for a partial clip.
+Detection admission uses the shared SQLite jobs database before reading upload
+bodies. Defaults are 30 requests per rolling minute and 500 per rolling day per
+key, plus 10 active jobs per key and 50 active jobs across the service. Configure
+these with `VOICEGUARD_RATE_PER_MINUTE`, `VOICEGUARD_RATE_PER_DAY`,
+`VOICEGUARD_MAX_ACTIVE_PER_KEY`, and `VOICEGUARD_MAX_ACTIVE_JOBS` in `.env`.
+Uploading, queued, and running jobs count as active. Per-key limits return `429`;
+the service limit returns `503`, both with `Retry-After`. Failed uploads still
+count toward request quotas, while their capacity reservations are released.
 
 ---
 
@@ -452,9 +484,9 @@ customer audio.
 
 ### 9.1 Nightly encrypted backup
 
-`deploy/backup.py` snapshots `jobs.db` through SQLite's online backup API (a plain
+`deploy/backup.py` snapshots `state/jobs.db` through SQLite's online backup API (a plain
 file copy of a WAL-mode database is not consistent), plus `auth_keys.json`,
-`governance/audit_log.jsonl`, and `evaluations.db`, optionally Fernet-encrypted,
+`state/governance/audit_log.jsonl`, and `state/evaluations.db`, always Fernet-encrypted,
 to Spaces. Raw evaluation audio is deliberately not copied nightly; retain it by
 Droplet snapshot or re-upload it from its approved source.
 
@@ -486,7 +518,10 @@ chmod 644 /etc/cron.d/voiceguard-backup
 ```
 
 The volume path is `voiceguard_vg-data` because `docker-compose.prod.yml` pins
-`name: voiceguard`. Run it once by hand and confirm it prints uploaded keys.
+`name: voiceguard`. Run it once by hand and confirm every uploaded key ends in
+`.enc`. A missing or invalid `VOICEGUARD_BACKUP_KEY` now stops the job before
+any snapshot or remote client is created. Keep the key in protected escrow;
+losing it makes every new backup unreadable.
 
 Also enable weekly DO droplet snapshots as a second line of defence.
 
@@ -496,6 +531,64 @@ Also enable weekly DO droplet snapshots as a second line of defence.
 - The backend should poll `/ping` as an uptime check.
 - Docker logs are capped at 10 MB × 3 files per service by the compose `logging`
   block, so they cannot fill the disk.
+
+### 9.3 Model approval, account budgets and retention
+
+The source-controlled `model_store/APPROVED.json` pins the exact active
+`bundle.json` digest. A model promotion must update that file in a reviewed
+source change; changing Spaces objects and their self-reported hashes alone
+cannot authorize a release. CI pull and image build reject a bundle that does
+not match the approval, and serving uses PyTorch's restricted checkpoint loader.
+Do not overwrite the approval digest as an automatic response to a mismatch:
+investigate the source and approve the intended artifact first.
+
+Issue keys for one customer with the same stable account identifier:
+
+```bash
+python auth.py create --client "Example customer" --account-id acct_example
+python auth.py assign-account k_existing acct_example
+```
+
+Existing keys without an account ID remain isolated by key ID until assigned.
+Pause submissions while reassigning an existing key so in-flight reservations
+cannot retain the old account ID. The command moves that key's stored job,
+request, audio-usage and CPU-usage rows to the new account before publishing the new
+key record. Set `VOICEGUARD_RATE_PER_ACCOUNT_DAY`,
+`VOICEGUARD_MAX_ACTIVE_PER_ACCOUNT` and
+`VOICEGUARD_AUDIO_SECONDS_PER_ACCOUNT_DAY` alongside per-key/global limits.
+Decoded-audio limits are separate from CPU limits. Upload finalization reserves
+`VOICEGUARD_CPU_RESERVATION_PER_JOB` before queueing; legacy internal enqueues
+reserve at claim. The worker then settles against measured
+process CPU time. A crashed or timed-out attempt is charged the full reservation.
+Set `VOICEGUARD_CPU_SECONDS_PER_ACCOUNT_DAY` and
+`VOICEGUARD_CPU_SECONDS_GLOBAL_DAY` from staging measurements. The defaults
+assume a 2-CPU worker and an 1800-second wall deadline. The worker emits a
+deduplicated `cpu_budget_threshold` warning at 80% of either daily budget;
+route this warning to an on-call alert. It does not include parser CPU,
+evaluation workload, GPU use or cloud charges. Configure cloud spend alerts
+and evaluate those costs separately before public exposure.
+
+Retention is intentionally **not scheduled or enabled by this source change**.
+After the product/privacy owner approves periods and an encrypted restore has
+been tested, preview a cleanup against the stopped or quiescent service with
+`VOICEGUARD_JOBS_DB`, `VOICEGUARD_JOBS_INPUT`, `VOICEGUARD_EVALUATION_DB` and
+`VOICEGUARD_EVALUATION_DIR` pointed at the actual state volume:
+
+```bash
+python retention.py --job-days 30 --evaluation-days 90 --orphan-days 2
+python retention.py --job-days 30 --evaluation-days 90 --orphan-days 2 --apply
+```
+
+The first command opens databases read-only and only reports candidates. The
+second removes finished jobs and terminal evaluation batches older than the
+approved periods. Active work, dataset-linked batches and files outside the
+configured storage roots are skipped. Unreferenced old files in the flat upload
+directory are also removed after the orphan period. Use an access-controlled operator log;
+the preview includes identifiers. An interrupted cleanup may leave a DB row
+whose file is gone; rerun after investigation. Configure Spaces backup and
+Droplet snapshot lifecycle periods separately: a local deletion cannot erase
+data from existing backups. Record legal-hold exceptions before applying the
+policy. Do not use the example day counts without an approved retention policy.
 
 ---
 
@@ -529,6 +622,7 @@ Be explicit with stakeholders about these.
 ```bash
 cd /srv/voiceguard
 sed -i "s|^VOICEGUARD_IMAGE=.*|VOICEGUARD_IMAGE=registry.digitalocean.com/your-registry/voiceguard:$NEW_SHA|" .env
+sed -i "s|^VOICEGUARD_PARSER_IMAGE=.*|VOICEGUARD_PARSER_IMAGE=registry.digitalocean.com/your-registry/voiceguard-parser:$NEW_SHA|" .env
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d
 docker compose -f docker-compose.prod.yml ps        # wait for api = healthy
@@ -537,8 +631,7 @@ curl -sk https://localhost:8443/ping
 
 ### Roll back
 
-Point `VOICEGUARD_IMAGE` at the previous SHA tag and repeat. This is why SHA tags
-are never overwritten.
+Point both `VOICEGUARD_IMAGE` and `VOICEGUARD_PARSER_IMAGE` at the previous SHA tag and repeat. This is why SHA tags are never overwritten.
 
 ### Update the model bundle
 
@@ -571,10 +664,13 @@ python bundle_registry.py verify <version>   # whatever `active` printed
 
 ```bash
 docker compose -f docker-compose.prod.yml down
-# decrypt if VOICEGUARD_BACKUP_KEY was set, then:
-cp jobs.db evaluations.db auth_keys.json /var/lib/docker/volumes/voiceguard_vg-data/_data/
-mkdir -p /var/lib/docker/volumes/voiceguard_vg-data/_data/governance
-cp audit_log.jsonl /var/lib/docker/volumes/voiceguard_vg-data/_data/governance/
+# First decrypt each .enc object using the escrowed VOICEGUARD_BACKUP_KEY in a
+# private scratch directory, verify the recovered files, then:
+VG_DATA=/var/lib/docker/volumes/voiceguard_vg-data/_data
+mkdir -p "$VG_DATA/state/governance"
+cp jobs.db evaluations.db "$VG_DATA/state/"
+cp auth_keys.json "$VG_DATA/"
+cp audit_log.jsonl "$VG_DATA/state/governance/"
 docker compose -f docker-compose.prod.yml up -d
 ```
 

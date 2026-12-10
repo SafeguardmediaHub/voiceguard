@@ -3,6 +3,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bundle_registry as br
+from governance import sha256_file
 
 
 def _make_bundle(dirpath, version="vtest", corrupt=None, missing=None):
@@ -37,6 +38,38 @@ def test_write_and_read_manifest_roundtrip(tmp_path):
 def test_validate_bundle_accepts_intact(tmp_path):
     d = _make_bundle(str(tmp_path / "vtest"))
     br.validate_bundle(d)  # must not raise
+
+
+def test_independent_approval_rejects_self_consistent_forgery(tmp_path):
+    store = tmp_path / "store"
+    bundle = _make_bundle(str(store / "vtest"))
+    (store / "APPROVED.json").write_text(json.dumps({
+        "version": "vtest", "bundle_sha256": sha256_file(os.path.join(bundle, "bundle.json")),
+    }), encoding="utf-8")
+    br.verify_approved_bundle(bundle, store)
+    # Rewrite both the artifact and its self-attested manifest hash. Local
+    # consistency succeeds, while the separately approved digest must reject.
+    with open(os.path.join(bundle, "aasist.pt"), "ab") as stream:
+        stream.write(b"changed")
+    manifest = br.read_manifest(bundle)
+    manifest["files"]["aasist.pt"]["sha256"] = sha256_file(os.path.join(bundle, "aasist.pt"))
+    with open(os.path.join(bundle, "bundle.json"), "w", encoding="utf-8") as stream:
+        json.dump(manifest, stream)
+    br.validate_bundle(bundle)
+    with pytest.raises(br.BundleError, match="source-approved digest"):
+        br.verify_approved_bundle(bundle, store)
+
+
+@pytest.mark.parametrize("version", ["../outside", "..", "a/../b", "C:\\escape", "v?1"])
+def test_remote_bundle_version_cannot_escape_store(tmp_path, version):
+    reg = br.Registry(store_dir=str(tmp_path / "store"))
+    class Source:
+        def get_object(self, **_kwargs):
+            raise AssertionError("remote access should not start for an invalid version")
+    # The active pointer is fetched before an explicit version is interpreted;
+    # use the existing fake remote abstraction to ensure no artifact path is used.
+    with pytest.raises(br.BundleError, match="invalid model bundle version"):
+        reg.pull(version, client=Source())
 
 
 def test_validate_bundle_rejects_missing_file(tmp_path):

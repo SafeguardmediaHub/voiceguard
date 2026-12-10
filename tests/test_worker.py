@@ -31,5 +31,10 @@ def test_process_one_scores_a_real_clip(tmp_path, monkeypatch):
     assert j["status"] == "done"
     assert j["result"]["verdict"] == exp["verdict"]
     assert abs(j["result"]["score"] - exp["score"]) < tol
+    assert j["cpu_reserved_seconds"] == 0
+    with jobs._connect() as conn:
+        charged = conn.execute("SELECT cpu_seconds FROM cpu_usage WHERE job_id=? AND attempt=1",
+                               (jid,)).fetchone()
+    assert charged is not None and charged[0] > 0
     assert not os.path.exists(inp)          # worker deleted the input
     assert worker.process_one() is False    # queue now empty

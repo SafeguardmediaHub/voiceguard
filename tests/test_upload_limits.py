@@ -11,7 +11,8 @@ import pytest
 from fastapi import FastAPI, File, UploadFile
 from fastapi.testclient import TestClient
 
-from upload_limits import EmptyUpload, LimitUploadBody, MIB, UploadTooLarge, copy_upload_limited
+from upload_limits import (EmptyUpload, LimitUploadBody, MIB, UploadTooLarge,
+                           copy_upload_limited, prepare_worker_input)
 
 
 def test_copy_upload_uses_bounded_reads_and_accepts_exact_limit():
@@ -30,6 +31,21 @@ def test_copy_upload_rejects_excess_and_empty():
         copy_upload_limited(io.BytesIO(b"a" * (MIB + 1)), io.BytesIO(), MIB)
     with pytest.raises(EmptyUpload):
         copy_upload_limited(io.BytesIO(), io.BytesIO(), MIB)
+
+
+def test_worker_input_permissions_use_open_descriptor(monkeypatch):
+    calls = []
+    monkeypatch.setenv("VOICEGUARD_SHARED_INPUT_GID", "10001")
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: calls.append(("owner", fd, uid, gid)),
+                        raising=False)
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: calls.append(("mode", fd, mode)),
+                        raising=False)
+    prepare_worker_input(7)
+    assert calls == [("owner", 7, -1, 10001), ("mode", 7, 0o640)]
+
+    monkeypatch.setenv("VOICEGUARD_SHARED_INPUT_GID", "0")
+    with pytest.raises(ValueError, match="must be positive"):
+        prepare_worker_input(7)
 
 
 def test_body_limit_runs_before_multipart_parser(monkeypatch):
@@ -67,6 +83,7 @@ def test_body_limit_runs_before_multipart_parser(monkeypatch):
 
 def test_body_limit_counts_chunks_without_content_length(monkeypatch):
     monkeypatch.setenv("VOICEGUARD_MAX_UPLOAD_MB", "1")
+    monkeypatch.setenv("VOICEGUARD_ADMIN_MAX_BODY_KB", "1")
     completed = []
 
     async def app(scope, receive, send):
@@ -95,6 +112,7 @@ def test_body_limit_counts_chunks_without_content_length(monkeypatch):
 
     assert asyncio.run(run("/detect", [b"a" * MIB, b"b" * MIB, b"c"])) == 413
     assert asyncio.run(run("/admin/evaluations/api/batches/b_1/files", [b"a" * (2 * MIB + 1)])) == 413
+    assert asyncio.run(run("/admin/evaluations/api/batches", [b"a" * 1024, b"b"])) == 413
     assert asyncio.run(run("/detect", [], [(b"content-length", str(2 * MIB + 1).encode())])) == 413
     assert completed == []
 

@@ -65,9 +65,8 @@ def sha256_file(path):
 
 
 def load_ckpt(path):
-    # weights_only=False: VoiceGuard checkpoints store numpy scalars + metadata dicts
-    # (PyTorch >=2.6 default changed). See Handoff_Summary_V9_Phase7.md.
-    return torch.load(path, map_location="cpu", weights_only=False)
+    from safe_model_load import load_checkpoint
+    return load_checkpoint(path)
 
 
 def retune(ckpt, low=None, high=None):

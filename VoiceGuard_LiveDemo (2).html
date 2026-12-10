@@ -647,8 +647,7 @@
     <h1>VoiceGuard V9 — Live Detection</h1>
     <div class="subtitle">Audio is analyzed in rolling 4-second windows through a two-stage cascade — a fast LCNN screener resolves clear cases, the full 3-model ensemble handles uncertain ones — with explanations, segment timeline, and watermark detection.</div>
     <div style="margin-top:12px;">
-      <input id="apiKey" type="password" placeholder="API key (vg_...)" style="width:16rem"
-             oninput="localStorage.setItem('vg_key', this.value)">
+      <input id="apiKey" type="password" placeholder="API key (vg_...)" style="width:16rem" autocomplete="off">
     </div>
   </header>
 
@@ -863,8 +862,6 @@ const compNote     = $('compNote');
 const historyEl    = $('history');
 $('serverUrl').textContent = SERVER_URL;
 
-// on load: restore saved API key
-document.getElementById('apiKey').value = localStorage.getItem('vg_key') || '';
 function authHeaders() {
   const k = (document.getElementById('apiKey').value || '').trim();
   return k ? { 'Authorization': 'Bearer ' + k } : {};
@@ -1251,7 +1248,13 @@ function updateUI(r, mode) {
     for (const [k, val] of Object.entries(r.explanation.measurements || {})) {
       const row = document.createElement('div');
       row.className = 'm-row';
-      row.innerHTML = `<span class="m-key">${k}</span><span class="m-val">${val}</span>`;
+      const key = document.createElement('span');
+      key.className = 'm-key';
+      key.textContent = k;
+      const value = document.createElement('span');
+      value.className = 'm-val';
+      value.textContent = String(val);
+      row.append(key, value);
       measurementsEl.appendChild(row);
     }
 
@@ -1261,7 +1264,13 @@ function updateUI(r, mode) {
         if (val === null) continue;
         const row = document.createElement('div');
         row.className = 'm-row';
-        row.innerHTML = `<span class="m-key">mic.${k}</span><span class="m-val">${val}</span>`;
+        const key = document.createElement('span');
+        key.className = 'm-key';
+        key.textContent = `mic.${k}`;
+        const value = document.createElement('span');
+        value.className = 'm-val';
+        value.textContent = String(val);
+        row.append(key, value);
         measurementsEl.appendChild(row);
       }
     }
@@ -1383,10 +1392,16 @@ function renderTimeline(segments, flagged, totalDuration) {
     for (const seg of flagged) {
       const row = document.createElement('div');
       row.className = 'flagged-row ' + verdictClass(seg.verdict);
-      row.innerHTML = `
-        <span class="time-range">${formatTime(seg.start_sec)} – ${formatTime(seg.end_sec)}</span>
-        <span class="verdict">${seg.verdict.replace(/_/g, ' ')}</span>
-        <span class="seg-score">${(seg.score * 100).toFixed(1)}%</span>`;
+      const time = document.createElement('span');
+      time.className = 'time-range';
+      time.textContent = `${formatTime(seg.start_sec)} – ${formatTime(seg.end_sec)}`;
+      const verdict = document.createElement('span');
+      verdict.className = 'verdict';
+      verdict.textContent = String(seg.verdict).replace(/_/g, ' ');
+      const score = document.createElement('span');
+      score.className = 'seg-score';
+      score.textContent = `${(seg.score * 100).toFixed(1)}%`;
+      row.append(time, verdict, score);
       flaggedList.appendChild(row);
     }
   }
@@ -1443,7 +1458,7 @@ function renderC2PA(c) {
   // Only show the panel if there's something meaningful to say
   if (c.has_credentials) {
     panel.classList.add('show');
-    if (c.is_ai_generated) {
+    if (c.ai_generated && c.valid === true) {
       panel.classList.add('ai_declared');
       icon.textContent = '⚠';
       title.textContent = 'C2PA credentials declare AI generation';
@@ -1452,19 +1467,23 @@ function renderC2PA(c) {
       icon.textContent = '📜';
       title.textContent = 'C2PA content credentials present';
     }
-    detail.textContent = c.message;
+    detail.textContent = c.summary || c.message || '';
 
     // Show key provenance info
     const rows = [];
     if (c.claim_generator) rows.push(['Generator', c.claim_generator]);
-    if (c.signature_issuer) rows.push(['Signed by', c.signature_issuer]);
+    if (c.signer) rows.push(['Signed by', c.signer]);
     if (c.creation_time) rows.push(['Created', c.creation_time]);
-    if (c.is_valid !== null) rows.push(['Signature valid', c.is_valid ? 'Yes' : 'Issues found']);
+    rows.push(['Signature valid', c.valid === true ? 'Yes' : c.valid === false ? 'No' : 'Unknown']);
 
     for (const [k, v] of rows) {
       const r = document.createElement('div');
       r.className = 'c2pa-meta-row';
-      r.innerHTML = `<span class="c2pa-meta-key">${k}:</span>${escapeHtml(String(v))}`;
+      const key = document.createElement('span');
+      key.className = 'c2pa-meta-key';
+      key.textContent = `${k}:`;
+      r.appendChild(key);
+      r.appendChild(document.createTextNode(String(v)));
       meta.appendChild(r);
     }
   } else {
@@ -1493,8 +1512,10 @@ function renderExplainability(r) {
 
   const seg = (r.flagged_segments || [])
     .map(s => `${s.start_sec.toFixed(1)}-${s.end_sec.toFixed(1)}s (${s.verdict})`).join(', ');
-  document.getElementById('ex-segments').innerHTML =
-    '<b>Flagged segments:</b> ' + (seg || 'none');
+  const segmentsEl = document.getElementById('ex-segments');
+  const segmentsLabel = document.createElement('b');
+  segmentsLabel.textContent = 'Flagged segments:';
+  segmentsEl.replaceChildren(segmentsLabel, document.createTextNode(' ' + (seg || 'none')));
 
   // Prosody observations are already rendered by updateUI() (obsList) with title/detail/lean;
   // not duplicated here.
@@ -1516,9 +1537,22 @@ function renderExplainability(r) {
   if (cp && cp.has_credentials) {
     const color = cp.lean === 'toward_fake' ? '#c0392b'
                 : cp.lean === 'toward_real' ? '#2e7d32' : '#555';
-    c2El.innerHTML = '<b>Content Credentials (C2PA):</b> '
-      + `<span style="color:${color};font-weight:600">${cp.summary || ''}</span>`
-      + (cp.claim_generator ? ` <span style="color:#888">· ${cp.claim_generator}</span>` : '');
+    c2El.replaceChildren();
+    const label = document.createElement('b');
+    label.textContent = 'Content Credentials (C2PA):';
+    c2El.appendChild(label);
+    c2El.appendChild(document.createTextNode(' '));
+    const summary = document.createElement('span');
+    summary.style.color = color;
+    summary.style.fontWeight = '600';
+    summary.textContent = cp.summary || '';
+    c2El.appendChild(summary);
+    if (cp.claim_generator) {
+      const generator = document.createElement('span');
+      generator.style.color = '#888';
+      generator.textContent = ' · ' + cp.claim_generator;
+      c2El.appendChild(generator);
+    }
   } else if (cp && cp.available) {
     c2El.innerHTML = '<b>Content Credentials (C2PA):</b> <span style="color:#888">none embedded</span>';
   } else {
@@ -1555,12 +1589,22 @@ function addHistoryRow(verdict, r, mode) {
   const segCount = r.segments ? r.segments.length : 0;
   const segNote = segCount > 1 ? ` · ${segCount} segments` : '';
   const casNote = r.cascade ? ` · ${(r.cascade.resolution_pct ?? 0).toFixed?.(0) ?? r.cascade.resolution_pct}% s1` : '';
-  const watermarkBadge = (r.watermark && r.watermark.detected)
-    ? '<span class="watermark-flag">🔐 WATERMARK</span>' : '';
-  row.innerHTML = `
-    <span class="time">${modeLabel} ${timeStr}</span>
-    <span class="verdict">${verdict.replace(/_/g, ' ')}${watermarkBadge}</span>
-    <span class="score">${r.pct ?? '–'}% · L:${r.lcnn ?? '–'} A:${r.aasist ?? '–'} W:${r.w2v ?? '–'} R:${r.rawnet ?? '–'}${casNote}${segNote}</span>`;
+  const time = document.createElement('span');
+  time.className = 'time';
+  time.textContent = `${modeLabel} ${timeStr}`;
+  const verdictEl = document.createElement('span');
+  verdictEl.className = 'verdict';
+  verdictEl.textContent = String(verdict).replace(/_/g, ' ');
+  if (r.watermark && r.watermark.detected) {
+    const badge = document.createElement('span');
+    badge.className = 'watermark-flag';
+    badge.textContent = '🔐 WATERMARK';
+    verdictEl.appendChild(badge);
+  }
+  const score = document.createElement('span');
+  score.className = 'score';
+  score.textContent = `${r.pct ?? '–'}% · L:${r.lcnn ?? '–'} A:${r.aasist ?? '–'} W:${r.w2v ?? '–'} R:${r.rawnet ?? '–'}${casNote}${segNote}`;
+  row.append(time, verdictEl, score);
   historyEl.insertBefore(row, historyEl.firstChild);
   while (historyEl.children.length > MAX_HISTORY) {
     historyEl.removeChild(historyEl.lastChild);

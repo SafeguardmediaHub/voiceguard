@@ -162,7 +162,8 @@ def _run_ffprobe(file_path, timeout=8):
     """Run ffprobe and return parsed JSON dict, or None on failure."""
     try:
         r = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
+            ["ffprobe", "-v", "quiet", "-protocol_whitelist", "file,pipe",
+             "-print_format", "json",
              "-show_format", "-show_streams", file_path],
             capture_output=True, text=True, timeout=timeout
         )

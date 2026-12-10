@@ -14,6 +14,8 @@ class _StubRegistry:
     through each outcome without touching the real 386 MB bundle."""
     def __init__(self, problems):
         self._problems = problems
+        import bundle_registry
+        self.store_dir = bundle_registry.STORE_DIR
 
     def __call__(self):
         return self
@@ -64,6 +66,12 @@ def test_detect_writes_verifiable_audit_entry(tmp_path, monkeypatch):
     assert len(entries) == 1
     e = entries[0]
     assert e["audit_id"] == r["audit_id"]
+    assert r["audit_status"] == "recorded"
+    assert r["audit_entry_hash"] == e["entry_hash"]
+    assert r["sha256"] == e["intake_sha256"]
+    assert r["bundle_version"] == detector.ACTIVE_VERSION
+    assert len(r["bundle_sha256"]) == 64
+    assert e["extra"]["bundle_sha256"] == r["bundle_sha256"]
     assert e["verdict"] == r["verdict"]
     assert len(e["intake_sha256"]) == 64           # full hash, not the truncated display
     assert e["model_versions"]["bundle"] == detector.ACTIVE_VERSION
@@ -126,3 +134,33 @@ def test_detect_has_explainability_fields():
     # whole response is JSON-serializable
     import json
     json.dumps(r)
+
+
+def test_wav_to_mel_follows_the_input_device():
+    # Kaggle held-out scoring runs with VOICEGUARD_DEVICE=cuda: the audio is on the
+    # GPU while the module-level mel window/filterbank were built on the CPU, and
+    # torch.stft refused ("input and window must be on the same device").
+    # The 'meta' device reproduces the mismatch without a GPU.
+    # Meta tensors hold no values, so the top_db floor's float() stops it later
+    # ("cannot be called on meta tensors"); on a real GPU that line works. What
+    # must not happen is the stft/filterbank device mismatch.
+    import torch
+    with pytest.raises(RuntimeError) as exc:
+        detector.wav_to_mel(torch.zeros(detector.CHUNK, device="meta"))
+    assert "meta tensors" in str(exc.value)
+    assert "same device" not in str(exc.value)
+
+
+def test_wav_to_mel_cpu_output_unchanged():
+    import torch
+    g = torch.Generator().manual_seed(0)
+    wav = torch.randn(detector.CHUNK, generator=g)
+    window = torch.hann_window(detector.WIN_LENGTH)
+    spec = torch.stft(wav, n_fft=detector.N_FFT, hop_length=detector.HOP_LENGTH,
+                      win_length=detector.WIN_LENGTH, window=window, center=True,
+                      pad_mode="reflect", return_complex=True)
+    mel = torch.matmul((spec.abs() ** 2).transpose(0, 1), detector._MEL_FB).transpose(0, 1)
+    db = 10.0 * torch.log10(torch.clamp(mel, min=1e-10))
+    db = torch.clamp(db, min=float(db.max()) - 80.0)
+    expected = ((db - db.mean()) / (db.std() + 1e-8)).unsqueeze(0).unsqueeze(0)
+    assert torch.equal(detector.wav_to_mel(wav), expected)

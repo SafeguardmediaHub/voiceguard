@@ -1,6 +1,7 @@
 import io
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -39,6 +40,26 @@ def test_batch_upload_dedup_and_metrics(evaluation_store):
     assert metric["source"] == "elevenlabs_v3"
     assert metric["catch_rate"] == 1.0
     assert metric["small_sample"] is True
+
+
+def test_evaluation_cpu_reservation_is_atomic_and_settled(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_EVAL_CPU_SECONDS_PER_KEY_DAY", "3603")
+    monkeypatch.setenv("VOICEGUARD_EVAL_CPU_SECONDS_GLOBAL_DAY", "7200")
+    batch = e.create_batch("key-a", "CPU budget", "cpu_budget", 0)
+    for name in ("one.wav", "two.wav"):
+        e.add_upload(batch["batch_id"], name, io.BytesIO(name.encode()), 1024)
+    e.start_batch(batch["batch_id"])
+    first = e.claim_next_sample()
+    assert first["cpu_reserved_seconds"] == 3600
+    assert e.claim_next_sample() is None
+    assert e.record_cpu_usage(first["sample_id"], first["attempts"], 2.5)
+    assert not e.record_cpu_usage(first["sample_id"], first["attempts"], 2.5)
+    e.complete_sample(first["sample_id"], {"verdict": "AUTO_REAL"})
+    second = e.claim_next_sample()
+    assert second is not None and second["sample_id"] != first["sample_id"]
+    e.complete_sample(second["sample_id"], {"verdict": "AUTO_REAL"})
+    assert e.claim_next_sample() is None
 
 
 def test_batch_details_identify_a_hard_case_and_preserve_model_evidence(evaluation_store):
@@ -102,6 +123,122 @@ def test_upload_rejects_unsupported_or_oversize_files(evaluation_store):
         e.add_upload(batch["batch_id"], "large.wav", io.BytesIO(b"x" * 11), 10)
 
 
+def test_admin_evaluation_retention_and_batch_limits(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_ACTIVE_BATCHES_PER_KEY", "1")
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_SAMPLES_PER_BATCH", "1")
+    monkeypatch.setenv("VOICEGUARD_EVAL_RETAINED_MB_PER_KEY", "1")
+    batch = e.create_batch("k_admin", "One", "one", 0)
+    with pytest.raises(e.EvaluationLimitExceeded, match="active evaluation batch"):
+        e.create_batch("k_admin", "Two", "two", 0)
+    e.add_upload(batch["batch_id"], "one.wav", io.BytesIO(b"a"), 2 * 1024 * 1024)
+    with pytest.raises(e.EvaluationLimitExceeded, match="sample limit"):
+        e.add_upload(batch["batch_id"], "two.wav", io.BytesIO(b"b"), 2 * 1024 * 1024)
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_SAMPLES_PER_BATCH", "3")
+    with pytest.raises(e.EvaluationLimitExceeded, match="retained-audio limit"):
+        e.add_upload(batch["batch_id"], "large.wav", io.BytesIO(b"b" * 1048576), 2 * 1024 * 1024)
+    assert len(e.get_batch(batch["batch_id"], include_samples=True)["samples"]) == 1
+    assert len(list((e._root_dir() / batch["batch_id"] / "input").iterdir())) == 1
+
+
+def test_admin_evaluation_global_retention_limit(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_EVAL_RETAINED_MB_GLOBAL", "1")
+    monkeypatch.setenv("VOICEGUARD_EVAL_RETAINED_MB_PER_KEY", "2")
+    first = e.create_batch("a", "One", "one", 0)
+    second = e.create_batch("b", "Two", "two", 0)
+    e.add_upload(first["batch_id"], "one.wav", io.BytesIO(b"a" * 600000), 1000000)
+    with pytest.raises(e.EvaluationLimitExceeded, match="service retained-audio"):
+        e.add_upload(second["batch_id"], "two.wav", io.BytesIO(b"b" * 600000), 1000000)
+
+
+def test_admin_retained_audio_cap_is_atomic(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_EVAL_RETAINED_MB_PER_KEY", "1")
+    batches = [e.create_batch("k_admin", str(i), f"source_{i}", 0) for i in range(2)]
+
+    def upload(item):
+        i, batch = item
+        try:
+            e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(bytes([65 + i]) * 600000), 1000000)
+            return "uploaded"
+        except e.EvaluationLimitExceeded:
+            return "limited"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(upload, enumerate(batches))) == ["limited", "uploaded"]
+
+
+def test_admin_evaluation_queue_and_repeat_run_limits(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_QUEUED_SAMPLES", "1")
+    monkeypatch.setenv("VOICEGUARD_EVAL_SAMPLES_PER_KEY_DAY", "1")
+    batches = [e.create_batch("k_admin", str(i), f"source_{i}", 0) for i in range(2)]
+    for i, batch in enumerate(batches):
+        e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(f"audio{i}".encode()), 1024)
+    e.start_batch(batches[0]["batch_id"], actor_key_id="k_admin")
+    with pytest.raises(e.EvaluationLimitExceeded, match="queue capacity"):
+        e.start_batch(batches[1]["batch_id"], actor_key_id="k_admin")
+    sample = e.claim_next_sample()
+    e.complete_sample(sample["sample_id"], {"verdict": "AUTO_REAL", "score": 0.1})
+    with pytest.raises(e.EvaluationLimitExceeded, match="daily evaluation"):
+        e.start_batch(batches[0]["batch_id"], actor_key_id="k_admin")
+    assert e.get_batch(batches[0]["batch_id"])["status"] == "complete"
+
+
+def test_admin_evaluation_queue_cap_is_atomic(evaluation_store, monkeypatch):
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_QUEUED_SAMPLES", "1")
+    batches = [e.create_batch("k_admin", str(i), f"source_{i}", 0) for i in range(2)]
+    for i, batch in enumerate(batches):
+        e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(f"audio{i}".encode()), 1024)
+
+    def start(batch):
+        try:
+            e.start_batch(batch["batch_id"])
+            return "queued"
+        except e.EvaluationLimitExceeded:
+            return "limited"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(start, batches)) == ["limited", "queued"]
+
+
+def test_crashed_evaluation_stops_after_bounded_attempts(evaluation_store, monkeypatch):
+    import sqlite3
+    e = evaluation_store
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS", "2")
+    batch = e.create_batch("k_admin", "Recovery", "recovery", 0)
+    e.add_upload(batch["batch_id"], "a.wav", io.BytesIO(b"audio"), 1024)
+    e.start_batch(batch["batch_id"])
+    for attempt in (1, 2):
+        assert e.claim_next_sample()["attempts"] == attempt
+        with sqlite3.connect(os.environ["VOICEGUARD_EVALUATION_DB"]) as conn:
+            conn.execute("UPDATE evaluation_samples SET started_at='2000-01-01T00:00:00+00:00'")
+        assert e.requeue_stale() == (1 if attempt == 1 else 0)
+    detail = e.get_batch(batch["batch_id"], include_samples=True)
+    assert detail["status"] == "complete_with_errors"
+    assert detail["samples"][0]["status"] == "error"
+    assert e.claim_next_sample() is None
+
+
+def test_stale_worker_cannot_overwrite_new_evaluation_attempt(evaluation_store):
+    import sqlite3
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Recovery", "recovery", 0)
+    e.add_upload(batch["batch_id"], "a.wav", io.BytesIO(b"audio"), 1024)
+    e.start_batch(batch["batch_id"])
+    old = e.claim_next_sample()
+    with sqlite3.connect(os.environ["VOICEGUARD_EVALUATION_DB"]) as conn:
+        conn.execute("UPDATE evaluation_samples SET started_at='2000-01-01T00:00:00+00:00'")
+    assert e.requeue_stale() == 1
+    new = e.claim_next_sample()
+    assert e.complete_sample(old["sample_id"], {"verdict": "stale"}, old["attempts"]) is False
+    assert e.fail_sample(old["sample_id"], "stale", old["attempts"]) is False
+    assert e.complete_sample(new["sample_id"], {"verdict": "AUTO_REAL"}, new["attempts"]) is True
+    assert e.get_batch(batch["batch_id"], include_samples=True)["status"] == "complete"
+
+
 def test_human_curation_creates_an_immutable_training_dataset_revision(evaluation_store):
     e = evaluation_store
     batch = e.create_batch("k_admin", "Reviewed clips", "reviewed_fake", 1)
@@ -136,6 +273,25 @@ def test_human_curation_creates_an_immutable_training_dataset_revision(evaluatio
     assert {sample["sample_id"] for sample in saved["samples"]} == {item["sample_id"] for item in uploaded}
 
 
+def test_dataset_archive_rejects_cumulative_source_size(evaluation_store, monkeypatch):
+    e = evaluation_store
+    batch = e.create_batch("k_admin", "Export", "export_source", 0)
+    uploaded = [
+        e.add_upload(batch["batch_id"], "a.wav", io.BytesIO(b"a" * 600000), 1000000),
+        e.add_upload(batch["batch_id"], "b.wav", io.BytesIO(b"b" * 600000), 1000000),
+    ]
+    e.start_batch(batch["batch_id"])
+    for _ in uploaded:
+        sample = e.claim_next_sample()
+        e.complete_sample(sample["sample_id"], {"verdict": "AUTO_REAL", "score": 0.1})
+    for item in uploaded:
+        e.update_curation(item["sample_id"], "approved_for_training", "train")
+    revision = e.create_dataset_revision("k_admin", "archive_cap")
+    monkeypatch.setenv("VOICEGUARD_MAX_EVAL_ARCHIVE_MB", "1")
+    with pytest.raises(e.EvaluationLimitExceeded, match="archive size"):
+        e.dataset_archive_entries(revision["revision_id"])
+
+
 def _scored_batch(e, source, label, flagged, total=10):
     """A completed batch where `flagged` of `total` clips were flagged as fake."""
     batch = e.create_batch("k_admin", "Stress " + source, source, label)
@@ -145,6 +301,7 @@ def _scored_batch(e, source, label, flagged, total=10):
     for i in range(total):
         sample = e.claim_next_sample()
         verdict = "AUTO_FAKE" if i < flagged else "AUTO_REAL"
+        e.record_cpu_usage(sample["sample_id"], sample["attempts"], 0.01)
         e.complete_sample(sample["sample_id"], {"verdict": verdict, "score": 0.99 if i < flagged else 0.01})
     return batch["batch_id"]
 
@@ -286,7 +443,9 @@ def _advice_batch(e, source, label, results):
         e.add_upload(batch["batch_id"], f"{i}.wav", io.BytesIO(f"adv|{source}|{i}|{batch['batch_id']}".encode()), 1024)
     e.start_batch(batch["batch_id"])
     for result in results:
-        e.complete_sample(e.claim_next_sample()["sample_id"], result)
+        sample = e.claim_next_sample()
+        e.record_cpu_usage(sample["sample_id"], sample["attempts"], 0.01)
+        e.complete_sample(sample["sample_id"], result)
     return batch["batch_id"]
 
 

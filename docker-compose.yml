@@ -1,25 +1,138 @@
 # VoiceGuard — API + worker. Both share the model bundle + job queue via named volumes.
 # Provide secrets in a .env file (SPACES_*, VOICEGUARD_*). See docs/API_REFERENCE.md.
 services:
+  parser-init:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.media-parser
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown 10002:10001 /run/voiceguard-parser && chmod 2770 /run/voiceguard-parser"]
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    network_mode: none
+    read_only: true
+    restart: "no"
+  media-parser:
+    stop_grace_period: 120s
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.media-parser
+    user: "10002:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    environment:
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_MAX_AUDIO_SECONDS: ${VOICEGUARD_MAX_AUDIO_SECONDS:-900}
+      VOICEGUARD_MAX_UPLOAD_MB: ${VOICEGUARD_MAX_UPLOAD_MB:-25}
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: ${VOICEGUARD_EVALUATION_MAX_UPLOAD_MB:-25}
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    depends_on:
+      parser-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; assert os.path.exists('/run/voiceguard-parser/parser.sock')"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+  state-init:
+    build: .
+    entrypoint: ["/bin/sh", "/app/deploy/init-isolated-state.sh"]
+    volumes:
+      - vg-data:/data
+    network_mode: none
+    read_only: true
+    restart: "no"
   api:
     build: .
     command: ["api"]
     ports: ["7860:7860"]
     env_file: [.env]
-    environment: { WORKERS: "3" }
+    # The worker mounts only this subtree; auth_keys.json stays at /data root.
     volumes:
       - vg-data:/data
       - vg-models:/app/model_store
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    # Dockerfile paths are overridden below so API and worker resolve the same DB.
+    environment:
+      WORKERS: "3"
+      VOICEGUARD_AUTH_KEYS: /data/auth_keys.json
+      VOICEGUARD_SHARED_INPUT_GID: "10001"
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
     restart: unless-stopped
   worker:
     build: .
     command: ["worker"]
-    env_file: [.env]
+    user: "10001:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2.0
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=512m"]
+    environment:
+      HOME: /tmp
+      USER: voiceguard
+      LOGNAME: voiceguard
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
+      PYTHONDONTWRITEBYTECODE: "1"
+      VOICEGUARD_MODEL_STORE: /app/model_store
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
+      VOICEGUARD_MAX_AUDIO_SECONDS: ${VOICEGUARD_MAX_AUDIO_SECONDS:-900}
+      VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY: ${VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY:-3600}
+      VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY: ${VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY:-36000}
+      VOICEGUARD_CPU_RESERVATION_PER_JOB: ${VOICEGUARD_CPU_RESERVATION_PER_JOB:-3600}
+      VOICEGUARD_CPU_SECONDS_PER_ACCOUNT_DAY: ${VOICEGUARD_CPU_SECONDS_PER_ACCOUNT_DAY:-14400}
+      VOICEGUARD_CPU_SECONDS_GLOBAL_DAY: ${VOICEGUARD_CPU_SECONDS_GLOBAL_DAY:-72000}
+      VOICEGUARD_MAX_JOB_ATTEMPTS: ${VOICEGUARD_MAX_JOB_ATTEMPTS:-2}
+      VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS: ${VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS:-2}
+      VOICEGUARD_MAX_JOB_WALL_SECONDS: ${VOICEGUARD_MAX_JOB_WALL_SECONDS:-1800}
+      VOICEGUARD_MAX_EVAL_WALL_SECONDS: ${VOICEGUARD_MAX_EVAL_WALL_SECONDS:-1800}
+      VOICEGUARD_WORKER_HEARTBEAT_SECONDS: ${VOICEGUARD_WORKER_HEARTBEAT_SECONDS:-15}
+      VOICEGUARD_ADVERSARIAL: ${VOICEGUARD_ADVERSARIAL:-1}
+      VOICEGUARD_FORCE_BUNDLE: ${VOICEGUARD_FORCE_BUNDLE:-}
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_REQUIRE_MEDIA_PARSER: "1"
+      VOICEGUARD_MAX_UPLOAD_MB: ${VOICEGUARD_MAX_UPLOAD_MB:-25}
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: ${VOICEGUARD_EVALUATION_MAX_UPLOAD_MB:-25}
     volumes:
-      - vg-data:/data
-      - vg-models:/app/model_store
-    depends_on: [api]
+      - type: volume
+        source: vg-data
+        target: /data/state
+        volume:
+          subpath: state
+      - vg-models:/app/model_store:ro
+      - parser-socket:/run/voiceguard-parser:ro
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
+      media-parser:
+        condition: service_healthy
     restart: unless-stopped
 volumes:
   vg-data:
   vg-models:
+  parser-socket:

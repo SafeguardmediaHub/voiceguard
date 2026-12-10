@@ -4,8 +4,9 @@
 #   docker compose -f docker-compose.prod.yml pull
 #   docker compose -f docker-compose.prod.yml up -d
 #
-# api and worker run the SAME image and share state through vg-data (SQLite job
-# queue + auth_keys.json + transient uploads). The ~387 MB v9i bundle is baked
+# api and worker run the SAME image. The API mounts the whole vg-data volume;
+# the worker mounts only its state/ subtree, which excludes auth_keys.json and
+# drift reports. The ~387 MB v9i bundle is baked
 # into the image — there is deliberately no model volume, because a named volume
 # is seeded from the image only while empty and would pin the model at whatever
 # version first started, making every later model update invisible.
@@ -17,6 +18,58 @@
 name: voiceguard
 
 services:
+  parser-init:
+    image: ${VOICEGUARD_PARSER_IMAGE:?Set VOICEGUARD_PARSER_IMAGE}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown 10002:10001 /run/voiceguard-parser && chmod 2770 /run/voiceguard-parser"]
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    network_mode: none
+    read_only: true
+    restart: "no"
+
+  media-parser:
+    stop_grace_period: 120s
+    image: ${VOICEGUARD_PARSER_IMAGE:?Set VOICEGUARD_PARSER_IMAGE}
+    user: "10002:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=128m"]
+    environment:
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_MAX_AUDIO_SECONDS: ${VOICEGUARD_MAX_AUDIO_SECONDS:-900}
+      VOICEGUARD_MAX_UPLOAD_MB: ${VOICEGUARD_MAX_UPLOAD_MB:-25}
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: ${VOICEGUARD_EVALUATION_MAX_UPLOAD_MB:-25}
+    volumes:
+      - parser-socket:/run/voiceguard-parser
+    depends_on:
+      parser-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; assert os.path.exists('/run/voiceguard-parser/parser.sock')"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  state-init:
+    image: ${VOICEGUARD_IMAGE}
+    entrypoint: ["/bin/sh", "/app/deploy/init-isolated-state.sh"]
+    volumes:
+      - vg-data:/data
+    network_mode: none
+    read_only: true
+    restart: "no"
+
   caddy:
     image: caddy:2-alpine
     # The ONLY published port, and only on the private VPC interface. Binding
@@ -41,8 +94,19 @@ services:
     # No `ports:` — reachable only from caddy on the internal compose network.
     expose: ["7860"]
     env_file: [.env]
+    environment:
+      VOICEGUARD_AUTH_KEYS: /data/auth_keys.json
+      VOICEGUARD_SHARED_INPUT_GID: "10001"
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
     volumes:
       - vg-data:/data
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
     healthcheck:
       # python-slim has no curl; urllib is already in the interpreter.
       test: ["CMD", "python", "-c",
@@ -60,10 +124,61 @@ services:
   worker:
     image: ${VOICEGUARD_IMAGE}
     command: ["worker"]
-    env_file: [.env]
+    user: "10001:10001"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2.0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+    environment:
+      HOME: /tmp
+      USER: voiceguard
+      LOGNAME: voiceguard
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
+      PYTHONDONTWRITEBYTECODE: "1"
+      VOICEGUARD_MODEL_STORE: /app/model_store
+      VOICEGUARD_JOBS_DB: /data/state/jobs.db
+      VOICEGUARD_JOBS_INPUT: /data/state/jobs_input
+      VOICEGUARD_EVALUATION_DB: /data/state/evaluations.db
+      VOICEGUARD_EVALUATION_DIR: /data/state/evaluations
+      VOICEGUARD_GOVERNANCE_DIR: /data/state/governance
+      VOICEGUARD_MAX_AUDIO_SECONDS: ${VOICEGUARD_MAX_AUDIO_SECONDS:-900}
+      VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY: ${VOICEGUARD_AUDIO_SECONDS_PER_KEY_DAY:-3600}
+      VOICEGUARD_AUDIO_SECONDS_PER_ACCOUNT_DAY: ${VOICEGUARD_AUDIO_SECONDS_PER_ACCOUNT_DAY:-7200}
+      VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY: ${VOICEGUARD_AUDIO_SECONDS_GLOBAL_DAY:-36000}
+      VOICEGUARD_CPU_RESERVATION_PER_JOB: ${VOICEGUARD_CPU_RESERVATION_PER_JOB:-3600}
+      VOICEGUARD_CPU_SECONDS_PER_ACCOUNT_DAY: ${VOICEGUARD_CPU_SECONDS_PER_ACCOUNT_DAY:-14400}
+      VOICEGUARD_CPU_SECONDS_GLOBAL_DAY: ${VOICEGUARD_CPU_SECONDS_GLOBAL_DAY:-72000}
+      VOICEGUARD_MAX_JOB_ATTEMPTS: ${VOICEGUARD_MAX_JOB_ATTEMPTS:-2}
+      VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS: ${VOICEGUARD_MAX_EVAL_SAMPLE_ATTEMPTS:-2}
+      VOICEGUARD_MAX_JOB_WALL_SECONDS: ${VOICEGUARD_MAX_JOB_WALL_SECONDS:-1800}
+      VOICEGUARD_MAX_EVAL_WALL_SECONDS: ${VOICEGUARD_MAX_EVAL_WALL_SECONDS:-1800}
+      VOICEGUARD_WORKER_HEARTBEAT_SECONDS: ${VOICEGUARD_WORKER_HEARTBEAT_SECONDS:-15}
+      VOICEGUARD_ADVERSARIAL: ${VOICEGUARD_ADVERSARIAL:-1}
+      VOICEGUARD_FORCE_BUNDLE: ${VOICEGUARD_FORCE_BUNDLE:-}
+      VOICEGUARD_MEDIA_PARSER_SOCKET: /run/voiceguard-parser/parser.sock
+      VOICEGUARD_REQUIRE_MEDIA_PARSER: "1"
+      VOICEGUARD_MAX_UPLOAD_MB: ${VOICEGUARD_MAX_UPLOAD_MB:-25}
+      VOICEGUARD_EVALUATION_MAX_UPLOAD_MB: ${VOICEGUARD_EVALUATION_MAX_UPLOAD_MB:-25}
     volumes:
-      - vg-data:/data          # same volume: consumes the queue api writes to
-    depends_on: [api]
+      - type: volume
+        source: vg-data
+        target: /data/state
+        volume:
+          subpath: state
+      - parser-socket:/run/voiceguard-parser:ro
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      media-parser:
+        condition: service_healthy
     # 1 replica to start. Scaling up is safe if the queue backs up:
     #   docker compose -f docker-compose.prod.yml up -d --scale worker=2
     # Both shared-state paths are serialized — jobs.claim_next uses BEGIN IMMEDIATE,
@@ -76,5 +191,6 @@ services:
 
 volumes:
   vg-data:
+  parser-socket:
   caddy-data:
   caddy-config:

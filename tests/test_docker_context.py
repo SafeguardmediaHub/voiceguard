@@ -22,6 +22,18 @@ FORBIDDEN = [
     "governance",         # tamper-evident audit log: runtime state, lives on /data
     "AI_Audio_Detector_Phase_Plan.docx",
     ".pytest_cache",
+    "audit",            # detailed security findings are not runtime assets
+    "stress_set",       # local labelled audio corpus, never an image asset
+    "eval_out",         # local evaluation output
+    "retrain/out",      # local training output
+    "voiceguard-e7e41f7.tar.gz",  # local export archive
+    "urls.txt",         # local URL list
+    "exports",          # local model/data exports
+    "yt_audio",         # downloaded audio corpus
+    "yt_chunks",        # decoded audio chunks
+    "DEEP-VOICE - Fake", # local corpus
+    "chunks_real",      # decoded audio chunks
+    "chunks",           # decoded audio chunks
     "voice_guard 0ffline",  # nested duplicate copy of the whole project
 ]
 
@@ -33,6 +45,7 @@ REQUIRED = [
     "requirements.txt",
     "VoiceGuard_LiveDemo (2).html",   # served by GET / (api.py:108)
     "model_store/ACTIVE.json",
+    "model_store/APPROVED.json",
     "model_store/registry.jsonl",
     # Without the probe set the promotion health gate cannot certify inside the
     # image, and --skip-health becomes the only way to promote (D9).

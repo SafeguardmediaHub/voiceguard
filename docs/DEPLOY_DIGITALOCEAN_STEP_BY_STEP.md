@@ -3,6 +3,10 @@
 A complete walkthrough from an empty DigitalOcean account to a running, verified,
 VPC-private VoiceGuard API. Every browser click and every terminal command.
 
+**Existing installations:** Before using the updated Compose file, follow the
+[worker isolation migration](WORKER-ISOLATION-MIGRATION.md). The state initializer
+blocks startup if the legacy database/audio layout has not been migrated.
+
 **This is the beginner-friendly companion to [`DEPLOYMENT.md`](../DEPLOYMENT.md).**
 That file is the terse operator runbook using `doctl`. This file does the same
 thing through the web control panel. Same end state — pick whichever you prefer.
@@ -730,11 +734,18 @@ You should see `Login Succeeded`.
 
 ### 12.4 💻 WORKSTATION — Build
 
+Before the first rollout of the isolated worker and parser, complete
+[the state-migration and restore gate](WORKER-ISOLATION-MIGRATION.md).
+The reviewed production Compose file and both matching image tags must be
+present on the host; CI refuses a mismatched Compose file.
+
 ```bash
 SHA=$(git rev-parse --short HEAD)
 REG=registry.digitalocean.com/<REGISTRY_NAME>
 
 docker build -t $REG/voiceguard:$SHA -t $REG/voiceguard:latest .
+docker build -f deploy/Dockerfile.media-parser \
+  -t $REG/voiceguard-parser:$SHA -t $REG/voiceguard-parser:latest .
 ```
 
 **The first build takes 15–40 minutes.** It installs torch and transformers, then
@@ -754,6 +765,8 @@ While it runs, note what the Dockerfile is doing:
 ```bash
 docker push $REG/voiceguard:$SHA
 docker push $REG/voiceguard:latest
+docker push $REG/voiceguard-parser:$SHA
+docker push $REG/voiceguard-parser:latest
 ```
 
 The first push uploads roughly 1.2–1.5 GB compressed. Later pushes only send
@@ -822,10 +835,11 @@ chmod 600 .env
 nano .env
 ```
 
-Set exactly these five values:
+Set these values:
 
 ```ini
 VOICEGUARD_IMAGE=registry.digitalocean.com/<REGISTRY_NAME>/voiceguard:<SHA>
+VOICEGUARD_PARSER_IMAGE=registry.digitalocean.com/<REGISTRY_NAME>/voiceguard-parser:<SAME_SHA>
 VG_BIND_IP=10.114.0.3
 VG_PORT=8443
 WORKERS=3
@@ -839,6 +853,7 @@ Line by line:
 | Key | What to put | Why |
 |---|---|---|
 | `VOICEGUARD_IMAGE` | The **SHA tag**, not `latest` | Pinning to a SHA is what makes rollback deterministic |
+| `VOICEGUARD_PARSER_IMAGE` | The parser image with the **same SHA tag** | The worker refuses to start without the separate parser |
 | `VG_BIND_IP` | The private IP from [10.2](#102--vg-droplet--read-the-private-address) | Caddy binds here and nowhere else. `0.0.0.0` would expose the detector publicly |
 | `VG_PORT` | `8443` | Must match the firewall rule from [11.2](#112--panel--inbound-rules) |
 | `WORKERS` | `3` | 3 gunicorn workers on 4 vCPU leaves headroom for the worker container |
@@ -1028,9 +1043,9 @@ to `api:7860`. Caddy uses **MiB**; `26MB` would mean fewer bytes than `26MiB`.
 
 ## Phase 16 — Nightly encrypted backups
 
-`deploy/backup.py` snapshots `jobs.db` through SQLite's **online backup API** — a
+`deploy/backup.py` snapshots `state/jobs.db` through SQLite's **online backup API** — a
 plain file copy of a WAL-mode database is not consistent — plus `auth_keys.json`,
-`governance/audit_log.jsonl`, and `evaluations.db`, optionally Fernet-encrypted,
+`state/governance/audit_log.jsonl`, and `state/evaluations.db`, always Fernet-encrypted,
 to Spaces. Raw evaluation audio stays on the volume and is covered by a Droplet
 snapshot rather than a nightly Spaces copy.
 
@@ -1388,13 +1403,16 @@ when changing the permanent monitoring corpus.
 SHA=$(git rev-parse --short HEAD)
 REG=registry.digitalocean.com/<REGISTRY_NAME>
 docker build -t $REG/voiceguard:$SHA .
+docker build -f deploy/Dockerfile.media-parser -t $REG/voiceguard-parser:$SHA .
 docker push $REG/voiceguard:$SHA
+docker push $REG/voiceguard-parser:$SHA
 ```
 
 ```bash
 # VG DROPLET — point at it and restart
 cd /srv/voiceguard
 sed -i "s|^VOICEGUARD_IMAGE=.*|VOICEGUARD_IMAGE=registry.digitalocean.com/<REGISTRY_NAME>/voiceguard:$NEW_SHA|" .env
+sed -i "s|^VOICEGUARD_PARSER_IMAGE=.*|VOICEGUARD_PARSER_IMAGE=registry.digitalocean.com/<REGISTRY_NAME>/voiceguard-parser:$NEW_SHA|" .env
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d
 docker compose -f docker-compose.prod.yml ps      # wait for api = healthy
@@ -1405,8 +1423,7 @@ Expect ~3 minutes of downtime while the new API completes its startup check.
 
 ### Roll back
 
-Point `VOICEGUARD_IMAGE` at the previous SHA tag and repeat. This is the whole
-reason SHA tags are never overwritten.
+Point both image variables at the previous SHA tag and repeat. This is the whole reason SHA tags are never overwritten.
 
 ### Scale the worker if the queue backs up
 
@@ -1451,10 +1468,13 @@ python bundle_registry.py log v9h
 ```bash
 docker compose -f docker-compose.prod.yml down
 
-# Decrypt with VOICEGUARD_BACKUP_KEY if it was set, then:
-cp jobs.db evaluations.db auth_keys.json /var/lib/docker/volumes/voiceguard_vg-data/_data/
-mkdir -p /var/lib/docker/volumes/voiceguard_vg-data/_data/governance
-cp audit_log.jsonl /var/lib/docker/volumes/voiceguard_vg-data/_data/governance/
+# Decrypt each .enc object with the escrowed VOICEGUARD_BACKUP_KEY in a private
+# scratch directory and verify the recovered files, then:
+VG_DATA=/var/lib/docker/volumes/voiceguard_vg-data/_data
+mkdir -p "$VG_DATA/state/governance"
+cp jobs.db evaluations.db "$VG_DATA/state/"
+cp auth_keys.json "$VG_DATA/"
+cp audit_log.jsonl "$VG_DATA/state/governance/"
 
 docker compose -f docker-compose.prod.yml up -d
 ```

@@ -16,8 +16,10 @@ import detector
 import auth
 import jobs
 import evaluations
+from admission import AdmitDetect
 from request_protection import get_protection, hash_file_content
-from upload_limits import MIB, EmptyUpload, LimitUploadBody, UploadTooLarge, copy_upload_limited, file_limit_bytes
+from upload_limits import (MIB, EmptyUpload, LimitUploadBody, UploadTooLarge,
+                           copy_upload_limited, file_limit_bytes, prepare_worker_input)
 
 DRIFT_OUTPUT_DIR = os.environ.get("DRIFT_OUTPUT_DIR", os.path.join(detector.BASE, "output"))
 JOBS_INPUT_DIR = os.environ.get("VOICEGUARD_JOBS_INPUT", os.path.join(detector.BASE, "jobs_input"))
@@ -40,6 +42,7 @@ _ALLOWED_ORIGINS = [o.strip() for o in
                     os.environ.get("VOICEGUARD_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=_ALLOWED_ORIGINS,
                    allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(AdmitDetect)
 app.add_middleware(LimitUploadBody)
 
 
@@ -91,6 +94,14 @@ def require_evaluation_admin(creds: HTTPAuthorizationCredentials = Depends(secur
     if not ({"admin", "evaluations:admin"} & scopes):
         raise HTTPException(status_code=403,
                             detail="This endpoint requires an admin evaluation API key")
+    return rec
+
+
+def require_drift_reader(creds: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    """Restrict global model-health and retraining diagnostics to operators."""
+    rec = require_api_key(creds)
+    if not ({"admin", "drift:read"} & set(rec.get("scopes") or [])):
+        raise HTTPException(status_code=403, detail="This endpoint requires drift read access")
     return rec
 
 
@@ -204,6 +215,7 @@ def detect_route(request: Request,
     try:
         with tmp:
             copy_upload_limited(file.file, tmp, max_bytes)
+            prepare_worker_input(tmp.fileno())
 
         if detector.REQUEST_PROTECTION_ENABLED:
             file_hash = hash_file_content(tmp.name)
@@ -217,13 +229,18 @@ def detect_route(request: Request,
                     headers={"Retry-After": str(int(retry_after) + 1)})
 
         # The saved file persists until the worker consumes it.
-        job_id = jobs.enqueue(client["client"], client["key_id"], tmp.name)
+        job_id = request.state.reservation_job_id
+        jobs.finalize_upload(job_id, tmp.name)
         queued = True
         return {"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}
     except UploadTooLarge:
         return JSONResponse(status_code=413, content={"error": "File too large", "max_mb": max_mb})
     except EmptyUpload:
         return JSONResponse(status_code=400, content={"error": "Empty audio file"})
+    except jobs.AdmissionDenied as denied:
+        return JSONResponse(status_code=denied.status_code,
+                            content={"error": denied.reason, "retry_after_sec": denied.retry_after},
+                            headers={"Retry-After": str(denied.retry_after)})
     finally:
         if not queued:
             _safe_unlink(tmp.name)
@@ -249,12 +266,11 @@ def get_job(job_id: str, client: dict = Depends(require_api_key)):
 
 
 @app.get("/drift")
-def drift_composite(client: dict = Depends(require_api_key)):
+def drift_composite(client: dict = Depends(require_drift_reader)):
     baseline = _drift_read_json("drift_baseline.json")
     latest   = _drift_latest_report()
     return _json_safe({
         "available":   baseline is not None or latest is not None,
-        "output_dir":  DRIFT_OUTPUT_DIR,
         "baseline":    baseline,
         "latest":      latest,
         "history":     _drift_history(),
@@ -264,7 +280,7 @@ def drift_composite(client: dict = Depends(require_api_key)):
 
 
 @app.get("/drift/latest")
-def drift_latest(client: dict = Depends(require_api_key)):
+def drift_latest(client: dict = Depends(require_drift_reader)):
     r = _drift_latest_report()
     if r is None:
         return JSONResponse(status_code=404, content={"available": False, "message": "no drift runs yet"})
@@ -272,12 +288,12 @@ def drift_latest(client: dict = Depends(require_api_key)):
 
 
 @app.get("/drift/history")
-def drift_history_route(limit: int = 50, client: dict = Depends(require_api_key)):
+def drift_history_route(limit: int = 50, client: dict = Depends(require_drift_reader)):
     return _json_safe({"runs": _drift_history(limit)})
 
 
 @app.get("/drift/baseline")
-def drift_baseline_route(client: dict = Depends(require_api_key)):
+def drift_baseline_route(client: dict = Depends(require_drift_reader)):
     b = _drift_read_json("drift_baseline.json")
     if b is None:
         return JSONResponse(status_code=404, content={"available": False, "message": "no baseline set"})
@@ -411,7 +427,10 @@ def evaluation_dataset_archive(revision_id: str, client: dict = Depends(require_
     deployed bundle.  Every manifest row contains the frozen revision ID and
     SHA-256 so the GPU run can be reproduced and audited later.
     """
-    revision, samples = evaluations.dataset_archive_entries(revision_id)
+    try:
+        revision, samples = evaluations.dataset_archive_entries(revision_id)
+    except evaluations.EvaluationLimitExceeded as e:
+        return JSONResponse(status_code=413, content={"error": str(e)})
     if revision is None:
         return JSONResponse(status_code=404, content={"error": "dataset revision not found"})
     fd, archive_path = tempfile.mkstemp(prefix="voiceguard-dataset-", suffix=".zip")
@@ -462,6 +481,8 @@ def evaluation_create_batch(name: str = Form(...), source: str = Form(...), labe
                             notes: str = Form(""), client: dict = Depends(require_evaluation_admin)):
     try:
         batch = evaluations.create_batch(client["key_id"], name, source, label, notes)
+    except evaluations.EvaluationLimitExceeded as e:
+        return JSONResponse(status_code=429, content={"error": str(e)})
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
     return _json_safe(batch)
@@ -473,12 +494,16 @@ def evaluation_upload_files(batch_id: str, files: list[UploadFile] = File(...),
     max_mb = int(os.environ.get("VOICEGUARD_EVALUATION_MAX_UPLOAD_MB",
                                 os.environ.get("VOICEGUARD_MAX_UPLOAD_MB", "25")))
     uploaded, duplicates, errors = [], [], []
+    capacity_exceeded = False
     for file in files:
         try:
             result = evaluations.add_upload(batch_id, file.filename, file.file, max_mb * 1024 * 1024)
             (duplicates if result["status"] == "duplicate" else uploaded).append(result)
         except KeyError:
             return JSONResponse(status_code=404, content={"error": "batch not found"})
+        except evaluations.EvaluationLimitExceeded as e:
+            capacity_exceeded = True
+            errors.append({"filename": file.filename, "error": str(e)})
         except ValueError as e:
             errors.append({"filename": file.filename, "error": str(e)})
         finally:
@@ -486,7 +511,8 @@ def evaluation_upload_files(batch_id: str, files: list[UploadFile] = File(...),
                 file.file.close()
             except Exception:
                 pass
-    code = 413 if any(e["error"] == "file too large" for e in errors) else 200
+    code = (429 if capacity_exceeded else
+            413 if any(e["error"] == "file too large" for e in errors) else 200)
     return JSONResponse(status_code=code, content=_json_safe({
         "uploaded": uploaded, "duplicates": duplicates, "errors": errors, "max_mb": max_mb,
     }))
@@ -495,9 +521,11 @@ def evaluation_upload_files(batch_id: str, files: list[UploadFile] = File(...),
 @app.post("/admin/evaluations/api/batches/{batch_id}/run", status_code=202)
 def evaluation_run_batch(batch_id: str, client: dict = Depends(require_evaluation_admin)):
     try:
-        batch = evaluations.start_batch(batch_id)
+        batch = evaluations.start_batch(batch_id, actor_key_id=client["key_id"])
     except KeyError:
         return JSONResponse(status_code=404, content={"error": "batch not found"})
+    except evaluations.EvaluationLimitExceeded as e:
+        return JSONResponse(status_code=429, content={"error": str(e)})
     except (PermissionError, ValueError) as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
     return _json_safe({"batch_id": batch_id, "status": batch["status"],
