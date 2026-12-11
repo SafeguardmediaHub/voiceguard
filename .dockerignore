@@ -70,8 +70,8 @@ model_store/*
 !model_store/ACTIVE.json
 !model_store/APPROVED.json
 !model_store/registry.jsonl
-!model_store/v9i
-!model_store/v9i/**
+!model_store/v9x
+!model_store/v9x/**
 data/
 cv-corpus-*/
 bias_audit/

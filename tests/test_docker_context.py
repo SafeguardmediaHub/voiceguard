@@ -182,3 +182,15 @@ def test_active_bundle_is_in_the_build_context():
     assert dropped == [], (
         f"active bundle {active!r} is excluded from the Docker build context: {dropped}. "
         f"Whitelist it in .dockerignore (!model_store/{active} and !model_store/{active}/**).")
+
+
+def test_source_approval_matches_active_bundle():
+    """A promotion must update the reviewed source pointer with its approval."""
+    import json
+    with open(os.path.join(REPO, "model_store", "ACTIVE.json"), encoding="utf-8") as f:
+        active = json.load(f)[-1]["version"]
+    with open(os.path.join(REPO, "model_store", "APPROVED.json"), encoding="utf-8") as f:
+        approved = json.load(f)["version"]
+    assert approved == active, (
+        f"source approves {approved!r} but its active pointer names {active!r}; "
+        "commit the verified promotion record alongside APPROVED.json")
